@@ -753,7 +753,7 @@ Each project in `projects/<n>/` has:
 - `session.md` — structural session snapshot, updated on every sync (no LLM required). Contains tempo, track list, mixer state, and device names per track. Also updated by the LLM-powered `annotateSession()` when that runs.
 - `templates.md` — auto-detected session templates (append-only)
 - `conversations/` — one `.md` + `.json` per conversation
-- `knowledge/` — reference files injected into every prompt. `addie-notes.md` is created with the project and is also where Addie writes `save_note | project | …`
+- `knowledge/` — reference files injected into every prompt. `addie-notes.md` is created with the project and is also where Addie writes `save_note | project | …`. When a conversation is saved/closed, `intelligence/notes.js` consolidates an automatic summary into its own marked section (`<!-- addie:auto-summary:start/end -->`) of that file; everything outside the markers — the producer's text and saved notes — is never rewritten.
 
 ### Sync lifecycle
 

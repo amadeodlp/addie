@@ -5,6 +5,9 @@ const llm     = require('../services/llm');
 
 const NOTES_FILENAME = 'addie-notes.md';
 const MIN_WORDS      = 80;
+const AUTO_START     = '<!-- addie:auto-summary:start -->';
+const AUTO_END       = '<!-- addie:auto-summary:end -->';
+const escapeRe       = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
 const SYSTEM_PROMPT = [
   'You are maintaining a project knowledge file for a music producer working in Ableton Live.',
@@ -49,7 +52,11 @@ async function extractConversationNotes(project, convId, modelConfig) {
     return false;
   }
 
-  const currentNotes = context.readKnowledge(project, NOTES_FILENAME) || '';
+  // Only the automatic section is given as "current notes" to consolidate;
+  // the rest of the file is the producer's and stays untouched.
+  const fileNow      = context.readKnowledge(project, NOTES_FILENAME) || '';
+  const autoMatch    = fileNow.match(new RegExp(`${escapeRe(AUTO_START)}\\n?([\\s\\S]*?)\\n?${escapeRe(AUTO_END)}`));
+  const currentNotes = autoMatch ? autoMatch[1] : '';
   const userContent  = 'CURRENT PROJECT NOTES:\n' + currentNotes + '\n\n---\n\nCONVERSATION LOG:\n' + chatLog;
 
   let raw;
@@ -74,10 +81,15 @@ async function extractConversationNotes(project, convId, modelConfig) {
 
   if (!raw || raw.length < 20) return false;
 
-  const existing   = context.readKnowledge(project, NOTES_FILENAME) || '';
-  const headerEnd  = existing.indexOf('\n\n');
-  const header     = headerEnd !== -1 ? existing.slice(0, headerEnd) : existing;
-  const newContent = header + '\n\n' + raw;
+  // The automatic summary owns ONLY its marked section. Everything else in
+  // addie-notes.md — text the producer wrote, notes saved with save_note —
+  // is never rewritten.
+  const existing = context.readKnowledge(project, NOTES_FILENAME) || '';
+  const section  = `${AUTO_START}\n${raw}\n${AUTO_END}`;
+  const re       = new RegExp(`${escapeRe(AUTO_START)}[\\s\\S]*?${escapeRe(AUTO_END)}`);
+  const newContent = re.test(existing)
+    ? existing.replace(re, section)
+    : `${existing.trimEnd()}\n\n${section}\n`;
 
   context.writeKnowledge(project, NOTES_FILENAME, newContent);
   console.log('[notes] Project notes updated for "' + project + '" after conversation ' + convId + '.');
