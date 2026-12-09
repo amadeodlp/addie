@@ -43,6 +43,8 @@ Addie runs as three separate processes communicating over local HTTP and WebSock
 │  - Ableton path detection (IPC)                              │
 │  - User Library path detection (IPC)                         │
 │  - Forks the Node backend on startup                         │
+│  - Keeps the API key encrypted (safeStorage)                 │
+│  - Syncs the installed control surface on launch             │
 │  - Flushes chat buffers on close via HTTP                    │
 └──────────────────────────┬──────────────────────────────────┘
                            │ fork()
@@ -50,8 +52,9 @@ Addie runs as three separate processes communicating over local HTTP and WebSock
 │  Node.js Backend                              :3000          │
 │  app/server.js                                               │
 │  - Express HTTP + WebSocket server                           │
-│  - Chat pipeline orchestration                               │
+│  - Chat pipeline orchestration (native tool calling)         │
 │  - Session data management                                   │
+│  - Key/chord detection, sample library index                 │
 │  - Action execution with per-action track re-read            │
 │  - LLM calls (all providers)                                 │
 │  - RAG retrieval (via Python subprocess)                     │
@@ -66,7 +69,9 @@ Addie runs as three separate processes communicating over local HTTP and WebSock
 │  - Reads/writes Live   │   │  - Stays alive, model in RAM    │
 │    session data        │   └────────────────────────────────┘
 │  - HTTP server on :3001│
+│    (token-authenticated)│
 │  - Heartbeat monitoring│
+│  - Output level meters │
 │  - Rack traversal for  │
 │    VST/AU plugins      │
 │  - Full LOM coverage   │
@@ -86,21 +91,24 @@ addie/
 │   └── preload.js           contextBridge API exposed to renderer
 ├── app/
 │   ├── server.js            HTTP routes, WebSocket, bridge, startup
-│   ├── config.js            Config load/save with deep merge
+│   ├── config.js            Config load/save with deep merge; API key via the secret store
 │   ├── core/
-│   │   ├── chat.js          Pipeline orchestration, action confirmation gate
-│   │   ├── actions.js       Action execution, per-action resync, retry, read results, save_note
+│   │   ├── chat.js          Pipeline orchestration, tool loop, action confirmation gate
+│   │   ├── tools.js         Tool registry: JSON schemas, read tools (run now), write tools (→ action bodies)
+│   │   ├── actions.js       Action execution, per-action resync, retry, read results, save_note, JSON commands
 │   │   ├── actionSyntax.js  Action block parsing, name escaping (| → ¦), truncation helpers
 │   │   ├── prompt.js        System prompt construction
 │   │   ├── sync.js          Session state: fetchSession, fetchTrackDetails, browser, prompt formatters
 │   │   └── constraints.js   Single source of truth for all Ableton behavioral rules
 │   ├── intelligence/
-│   │   ├── reasoning.js     reason() — semantic track resolution
+│   │   ├── musicAnalysis.js Key detection (Krumhansl-Kessler) and chords per bar from notes
 │   │   ├── annotation.js    annotateSession() — LLM device analysis
 │   │   └── translator.js    Deterministic role/flag inference
 │   ├── services/
 │   │   ├── bridge.js        Python bridge watchdog + heartbeat
-│   │   ├── llm.js           LLM provider abstraction (OpenAI-compatible)
+│   │   ├── llm.js           LLM provider abstraction (OpenAI-compatible, tool calling)
+│   │   ├── bridgeToken.js   Shared secret for the Python bridge (~/.addie/bridge-token)
+│   │   ├── sampleLibrary.js Audio file index (User Library, Splice, extra roots) for search_samples
 │   │   └── rag.js           RAG retrieval (manages Python subprocess)
 │   ├── state/
 │   │   ├── context.js       Projects, conversations, knowledge, session.md
@@ -113,7 +121,8 @@ addie/
 │   ├── __init__.py          Ableton entry point (create_instance)
 │   ├── addie.py             ControlSurface class, command queue, dispatch
 │   ├── server.py            HTTP server, Future-based sync protocol, heartbeat
-│   ├── handlers.py          Live API implementations (50+ commands)
+│   ├── handlers.py          Live API implementations: session, devices, tracks, mixer, clips, automation, Arrangement
+│   ├── handlers_creative.py Clip editing, grooves, drum pads, rack variations, Simpler, scale, capture, metering
 │   ├── compat.py            Cross-version shims: Live 10/11/12, Windows/macOS
 │   └── logger.py            [Addie] prefixed log_message wrapper
 ├── scripts/
@@ -127,6 +136,9 @@ addie/
 │   ├── kickstarts.json      Contextual suggestion prompts
 │   ├── style.css            Dark theme, all component styles
 │   └── assets/
+├── tests/
+│   ├── node/                node --test: tool loop, executor, syntax, key detection (fake bridge + fake LLM)
+│   └── python/              unittest: bridge handlers against a stubbed Live module
 ├── knowledge/
 │   ├── *.pdf                Audio engineering reference books
 │   └── .index/
@@ -166,7 +178,10 @@ addie/
 ```bash
 npm install
 npm start        # or: npm run dev  (opens DevTools)
+npm test         # Node tests (node --test tests/node/) + Python bridge tests (unittest)
 ```
+
+CI (`.github/workflows/build.yml`) runs the test job on every push to master and every PR. Tag pushes (`v*`) additionally build the macOS DMG and Windows EXE — both builds need the test job to pass — and attach them to the GitHub Release.
 
 ### First run — onboarding wizard
 
@@ -216,6 +231,17 @@ npm run build:mac   # macOS .dmg
 }
 ```
 
+In the packaged app `config.json` lives in the OS user-data folder and its `model.apiKey` is always empty. The key is stored encrypted with Electron `safeStorage` (DPAPI on Windows, Keychain on macOS) in `userData/secret.bin`:
+
+- `electron/main.js` decrypts it and passes it to the backend as `ADDIE_API_KEY` (with `ADDIE_SECRET_STORE=1`).
+- `config.js` puts it into `config.model.apiKey` in memory. Every `saveConfig()` hands the current key to the main process (`process.parentPort` message `store-api-key`), which re-encrypts it, and writes `config.json` without it.
+- A plaintext key found in `config.json` is moved into the secret store on the next start.
+- In dev runs (`npm run dev`) or when OS encryption is unavailable, the key stays in `config.json`.
+
+`model.legacyActions: true` switches the chat from native tool calling to text action blocks (see Section 8).
+
+**Bridge token.** `services/bridgeToken.js` creates `~/.addie/bridge-token` (32 random bytes, hex, mode 0600) on first run. Node sends it as `X-Addie-Token` on every bridge command; the Python server reads the same file and answers 401 to any request without it.
+
 ---
 
 ## 5. The Control Surface (Python)
@@ -229,7 +255,8 @@ An Ableton MIDI Remote Script loaded at startup via Preferences → MIDI. Suppor
 | `__init__.py` | `create_instance()` entry point Ableton calls |
 | `addie.py` | `ControlSurface` subclass, command queue, `update_display` dispatch |
 | `server.py` | Threaded HTTP server on `:3001`, `_Future` sync protocol, heartbeat |
-| `handlers.py` | All Live API command implementations |
+| `handlers.py` | Live API commands: session, devices, tracks, mixer, routing, clips, automation, Arrangement |
+| `handlers_creative.py` | Clip editing, copy, grooves, drum pads, rack variations, Simpler, audio clips, scale, capture MIDI, level metering |
 | `compat.py` | Version/platform shims — see Section 18 |
 | `logger.py` | `[Addie]`-prefixed wrapper around `log_message` |
 
@@ -291,6 +318,21 @@ Everything is wrapped in a try/except. Individual command failures return `{'err
 **Arrangement View:**
 `get_arrangement` (clips per track + locators), `arrangement_place_clip` (copy a Session clip, with its clip envelopes, to a beat — `Track.duplicate_clip_to_arrangement`), `arrangement_create_midi_clip` (`Track.create_midi_clip`, Live 12.1.10+, optional notes and name), `arrangement_delete_clip` (by start beat), `set_locator` (create/rename a cue point at a beat; requires transport stopped)
 
+**Creative commands** (`handlers_creative.py`; params are a JSON payload, see Section 9):
+- `clip_edit` — `op`: `quantize` (grid 1/4…1/32 incl. triplets, amount), `quantize_pitch` (quantize only the notes of one pitch), `duplicate_loop`, `crop`, `set` (loop/markers, launch mode, warp mode, gain, coarse/fine pitch, legato, velocity amount, color, groove)
+- `copy_clip` — `ClipSlot.duplicate_clip_to` to another slot on the same or another track of the same type
+- `get_grooves`, `set_groove` — list the groove pool (timing/random/velocity/quantization amounts, base), edit a groove, assign or remove a groove on a clip
+- `drum_pad` — `choke` (choke group), `copy_pad` (`RackDevice.copy_pad`), `mute`, `solo`
+- `rack_variation` — `store`, `recall`, `delete`, `randomize` (macros), selected index
+- `simpler` — `load_sample` (`replace_sample` by absolute path; also a Simpler inside a Drum Rack pad), `reverse`, `crop`, `warp_as`, `warp_double`, `warp_half`, `set` (playback mode etc.)
+- `create_audio_clip` — audio file into a Session slot or onto the Arrangement at a beat
+- `set_scale` — `Song.root_note` / `scale_name` (scale-aware devices and Scale Mode follow it)
+- `capture_midi` — `Song.capture_midi` (to Session or Arrangement)
+
+**Level metering:** `meter_start` begins sampling `output_meter_left/right` for the named tracks (or all, plus master) on every display tick for a given duration; `meter_result` returns per track the peak and mean meter value (0..1, Live's meter scale) with a dB conversion, the L/R peak balance and how many ticks sat at the top of the meter, sorted loudest first, plus whether the transport was playing. These are meter readings, not true-peak or LUFS measurements. Node polls until the window closes (`measure_levels` tool).
+
+`get_clips` also returns the scene names and the song's time signature.
+
 What the LOM does not allow, and Addie therefore does not attempt: writing Arrangement track-automation lanes, writing envelopes on clips already in the Arrangement (`automation_envelope` returns None there), and audio clip fades. Arrangement dynamics are built by writing clip envelopes on Session clips and placing those clips.
 
 **Excluded from LLM dispatch (real-time/recording operations):**
@@ -312,7 +354,7 @@ What the LOM does not allow, and Addie therefore does not attempt: writing Arran
 
 `set_warp_marker` adds a single warp marker to an audio clip, anchoring a position in the original audio file (`sample_time`, in seconds) to a position in Live's beat timeline (`warped_time`, in beats). `get_warp_markers` reads existing markers. `clear_warp_markers` removes all markers from a clip.
 
-Warp mode can be set alongside any marker operation (0=Beats, 1=Tones, 2=Texture, 3=Re-Pitch, 4=Complex, 5=ComplexPro). All three handlers require `is_audio_clip` and are only available on Live 11+.
+Warp mode can be set alongside any marker operation (0=Beats, 1=Tones, 2=Texture, 3=Re-Pitch, 4=Complex, 5=REX, 6=Complex Pro). All three handlers require `is_audio_clip` and are only available on Live 11+.
 
 ### Serialization
 
@@ -336,7 +378,9 @@ Warp mode can be set alongside any marker operation (0=Beats, 1=Tones, 2=Texture
 | Method | Path | Purpose |
 |---|---|---|
 | GET | `/health` | `{"ok": true, "heartbeat": <epoch>, "queue": <int>}` |
-| POST | `/api/bridge/command` | Main command path. 503 if heartbeat stale, 504 on timeout. |
+| POST | `/api/bridge/command` | Main command path. 401 without a valid `X-Addie-Token`, 503 if heartbeat stale, 504 on timeout. |
+
+The server sends no CORS headers, so browser pages cannot read its responses; the token keeps any other local process or web page from issuing commands.
 
 
 ---
@@ -346,8 +390,11 @@ Warp mode can be set alongside any marker operation (0=Beats, 1=Tones, 2=Texture
 ### Module responsibilities
 
 - **`server.js`** — HTTP routes, WebSocket routing, `sendToBridge()`, bridge watchdog wiring, startup/shutdown. No chat logic.
-- **`core/chat.js`** — Pipeline orchestration. Lazy session sync, reason(), track resolution, LLM call, action confirmation gate.
+- **`core/chat.js`** — Pipeline orchestration. Lazy session sync, track resolution by name, tool loop (or legacy text actions), action confirmation gate, wrap-up.
+- **`core/tools.js`** — Tool registry. Each tool has a JSON schema; READ tools have `run(args, ctx)` and return data to the model in the same turn; WRITE tools have `toBodies(args, ctx)` and become action bodies for the confirmation gate.
 - **`core/actions.js`** — Action execution. Per-action track re-read, LLM-assisted retry, read-back verification.
+- **`intelligence/musicAnalysis.js`** — `analyzeNotes()`: key (Krumhansl-Kessler correlation over duration×velocity-weighted pitch classes, tie-broken toward the first chord root and the downbeat bass so relative major/minor resolve correctly) and one chord per bar.
+- **`services/sampleLibrary.js`** — Indexes audio files (wav/aif/aiff/flac/mp3/ogg) under the User Library, Documents and Music folders and Splice, cached for 10 minutes; `searchSamples(query)` keeps files whose path contains every query word and ranks file-name hits above folder hits. Extra roots can be added with `setExtraRoots()`.
 - **`core/prompt.js`** — System prompt assembly. `buildSystemPrompt()`, `buildRagQuery()`, `parseChatHistory()`.
 - **`core/sync.js`** — Session state. `fetchSession()`, `fetchTrackDetails()`, `fetchBrowser()`, formatters, cache management.
 
@@ -485,40 +532,49 @@ Step 2 — RAG retrieval
     Local cosine similarity search (~2ms, no network)
     │
     ▼
-Step 3 — reason() [intelligence/reasoning.js]
-    Cheap LLM call (120 tokens max)
-    Input: session overview + recent message history
-    Output: { tracks: string[], need_action, refresh }
+Step 3 — Deterministic name-match
+    Scan the session track list for exact/stripped name mentions in the
+    message, cap at 8. No LLM call.
     │
     ▼
-Step 4 — Deterministic name-match
-    Scan session track list for exact/stripped name mentions in message
-    Union with reason() tracks, cap at 8
-    │
-    ▼
-Step 5 — Fresh reads
-    fetchTrackDetails for targeted tracks (full snapshot fills in the rest)
+Step 4 — Fresh reads
+    fetchTrackDetails for the mentioned tracks
     get_clips and get_arrangement for ALL tracks
+    Tools mode: only the mentioned tracks' parameters go in the prompt (the
+    model calls get_track_details for others). Legacy mode: the full snapshot
+    fills in every other track.
     │
     ▼
-Step 6 — Main LLM call (max 8192 tokens)
+Step 5 — Main LLM call (max 8192 tokens per model call)
     History: the most recent messages that fit a 60k-character budget
     (error banners and cancellations dropped, same-role messages merged).
     READ RESULTS from the previous batch are injected once.
-    If the reply is truncated (finish_reason length/max_tokens): one retry
-    with a smaller-batch instruction; if still truncated, nothing executes
-    and the producer is told to split the request.
+
+    Tools mode (default) — _runToolLoop(), up to 8 model calls:
+      • read tool calls run immediately; results (≤12k chars each) go back
+        as role:'tool' messages and the loop continues
+      • write tool calls in the same step as reads are NOT run: the model is
+        told they were deferred and re-issues them after seeing the data
+      • a step with only write calls ends the loop: each write becomes one or
+        more action bodies (tools.js toBodies) appended as ```action blocks
+      • truncated or unparsable tool arguments → nothing is proposed
+      • if the provider rejects the tools parameter, the turn is re-run in
+        legacy mode automatically
+    Legacy mode (model.legacyActions) — the model writes ```action blocks.
+      A truncated reply (finish_reason length/max_tokens) gets one retry
+      with a smaller-batch instruction; if still truncated, nothing executes.
     │
     ▼
-Step 7 — Action confirmation gate
+Step 6 — Action confirmation gate
     Unterminated action blocks are stripped; plan text (if any) is shown,
-    action_pending is sent. Execution waits for confirm/cancel.
+    action_pending is sent. Execution waits for confirm/cancel. What the read
+    tools returned is stored in the log's hidden ```results block.
     │
     ▼
-Step 8 — Action execution [core/actions.js] — see Section 9
+Step 7 — Action execution [core/actions.js] — see Section 9
     │
     ▼
-Step 9 — Wrap-up (max 1200 tokens)
+Step 8 — Wrap-up (max 1200 tokens)
     Follow-up LLM call with the result lines, read data, and a SESSION
     OVERVIEW re-read from Live after execution. Replies in the producer's
     language. The log stores the wrap-up plus a ```results block (result
@@ -530,7 +586,7 @@ Step 9 — Wrap-up (max 1200 tokens)
 ```
 [Persona + capabilities]
 [Constraints & Behavioral Rules — from constraints.js]
-[Action format reference — all commands with pipe-delimited syntax]
+[Tools mode: how to use read/write tools | Legacy: action format reference]
 [Parameter value rules — display units, quantized choice names]
 Bridge: connected | not connected
 
@@ -538,7 +594,7 @@ Bridge: connected | not connected
 [Mixer state + device chain for every track]
 
 DEVICE PARAMETERS
-[Full parameters: targeted tracks fresh this turn, all others from the snapshot]
+[Tools mode: mentioned tracks only | Legacy: all tracks (mentioned fresh, others from the snapshot)]
 
 CLIP LAYOUT
 [Session slots for ALL tracks, compact, with free slots]
@@ -549,7 +605,7 @@ ARRANGEMENT
 READ RESULTS   ← only after a batch that contained read actions
 [Data returned by get_clip_notes / read_automation / get_routing_options / get_arrangement]
 
---- INSTALLED DEVICES ---
+--- INSTALLED DEVICES ---   ← legacy mode only (tools mode: search_devices)
 [Browser list by category]
 
 --- REFERENCE KNOWLEDGE ---   ← only if RAG returned results
@@ -558,6 +614,36 @@ READ RESULTS   ← only after a batch that contained read actions
 --- PRODUCER CONTEXT ---
 [producer.md + project knowledge + last annotated session.md + templates.md]
 ```
+
+### Tools (`core/tools.js`)
+
+Tool names, arguments and descriptions are the model-facing contract; `toolSchemas()` builds the OpenAI `tools` array from them.
+
+**Read tools** — run immediately, result returned to the model in the same turn:
+
+| Tool | Returns |
+|---|---|
+| `get_track_details` | Full device parameters for named tracks |
+| `search_devices` | Matches from the browser list (plug-ins, instruments, effects, user library, packs) |
+| `read_clip_notes` | Notes of a clip (`pitch:start:dur:vel`, plus probability / velocity deviation when set) and the analysis: detected key with confidence and runner-up, chords per bar |
+| `read_automation` | A clip envelope's breakpoints |
+| `get_routing_options` | Valid input/output routing targets of a track |
+| `measure_levels` | Starts metering, waits the window, returns per-track meter peaks/means (needs the transport playing) |
+| `search_samples` | Absolute paths of matching audio files in the sample library |
+| `get_grooves` | The groove pool and each groove's amounts |
+
+**Write tools** — become action bodies, executed only after confirmation:
+
+- Devices: `set_parameter`, `load_device`, `delete_device`, `move_device`, `enable_device`
+- Tracks and mixer: `create_track`, `delete_track`, `rename_track`, `duplicate_track`, `group_tracks`, `ungroup_tracks`, `set_mixer`, `set_mute`, `set_solo`, `set_routing`, `create_return`, `delete_return`
+- Transport: `set_tempo`, `set_loop`, `set_scale`, `capture_midi`
+- Clips: `create_clip` (expands to create + notes + name), `write_notes` (notes may carry probability and velocity deviation), `rename_clip`, `delete_clip`, `copy_clip`, `edit_clip`, `create_audio_clip`, `create_scene`, `set_groove`
+- Automation: `write_automation`, `clear_automation`
+- Arrangement: `arrangement_place_clip`, `arrangement_create_midi_clip`, `arrangement_delete_clip`, `set_locator`, `arrange_from_scenes`
+- Instruments: `drum_pad`, `rack_variation`, `simpler`
+- Notes: `save_note`
+
+`arrange_from_scenes` takes an optional `start_bar` and a list of sections (`scene` by name or index, `bars`, optional `name`) and expands, using this turn's clip layout, into a locator per section plus `arrangement_place_clip` calls that repeat each clip of that scene to fill the section — a whole song structure from Session scenes in one confirmable plan.
 
 
 ---
@@ -602,9 +688,13 @@ For each action block in the LLM reply:
 
 `save_note` is executed locally (no bridge): `save_note | project | text` appends to the project's `knowledge/addie-notes.md`, `save_note | global | text` appends to `producer.md`. The text is everything after the second pipe, verbatim, so markdown tables survive.
 
+### JSON commands
+
+The creative commands (`clip_edit`, `copy_clip`, `set_groove`, `drum_pad`, `rack_variation`, `simpler`, `create_audio_clip`, `set_scale`, `capture_midi`) carry their parameters as one JSON object: `clip_edit | {"trackName":"Bass","slotIndex":0,"op":"quantize","grid":"1/16","amount":0.8}`. `_parseJsonPayload` parses it and unescapes the name fields (`trackName`, `targetTrack`, `deviceName`, `rackName`) before the bridge call. Notes in `set_clip_notes` / `arrangement_create_midi_clip` accept `pitch:start:dur:vel[:prob[:veldev]]`; probability and velocity deviation reach Live through `MidiNoteSpecification` (Live 11+).
+
 ### Read actions
 
-`get_clip_notes`, `read_automation`, `get_routing_options` and `get_arrangement` return data. Their payload is formatted compactly (`_formatReadData`; notes as `pitch:start:dur:vel`, capped at 6000 chars per action) and:
+In tools mode, reads happen inside the tool loop (Section 8) and never reach the executor. In legacy mode, `get_clip_notes`, `read_automation`, `get_routing_options` and `get_arrangement` are actions that return data. Their payload is formatted compactly (`_formatReadData`; notes as `pitch:start:dur:vel`, capped at 6000 chars per action) and:
 - shown to the wrap-up call, and
 - injected once into the next turn's prompt as READ RESULTS, and
 - stored in the conversation log's hidden ```results block.
@@ -705,8 +795,7 @@ Set endpoint to `http://localhost:11434/v1` (Ollama) or `http://localhost:1234/v
 
 | Call | Model | Max tokens | Purpose |
 |---|---|---|---|
-| `reason()` | Configured model | 120 | Semantic track resolution |
-| Main chat | Configured model | 8192 | Response + action generation |
+| Main chat / tool loop | Configured model | 8192 per call | Response, read tool calls, write plan (up to 8 calls per turn) |
 | Plan review | Configured model | 300 | Pre-execution check (only when names are unresolved) |
 | `analyzeAndCorrectAction()` | Configured model | 200 | Error correction |
 | Wrap-up | Configured model | 1200 | Post-execution summary |
@@ -714,6 +803,7 @@ Set endpoint to `http://localhost:11434/v1` (Ollama) or `http://localhost:1234/v
 ### Response handling
 
 - `chat()` returns `finishReason` and `truncated` (`length` / `max_tokens`). The pipeline never executes a truncated reply (see Section 8).
+- With `tools`, `chat()` also returns `toolCalls` (`id`, `name`, parsed `args`, `invalid` when the arguments are not valid JSON) and the raw `assistantMessage` to append before the `role:'tool'` results. A provider error that rejects the tools parameter returns `toolsUnsupported: true`, and the pipeline falls back to legacy text actions.
 - Transient provider errors (408/409/429/5xx/529 "overloaded", dropped connections) are retried with backoff (2 s, 6 s, 15 s) before an error reaches the chat.
 - On a 404 for an unknown model id, the error lists the model ids the endpoint actually serves.
 - Error banners ("⚠ …") are kept in the log for the producer but excluded from the history sent to the LLM.
@@ -855,7 +945,7 @@ Before any device action, re-read the target track from Live. No assumptions abo
 
 ### Determinism over cleverness
 
-The pipeline has one decision point that uses an LLM: `reason()`, which resolves which tracks the user is referring to. Everything else is deterministic. No conditional fetch logic, no safety nets correcting other safety nets.
+Before the main call, everything is deterministic: which tracks get fresh parameters is decided by name matching, and clip layout and Arrangement are always read for all tracks. Anything else the model needs, it asks for explicitly with read tools — no LLM pre-call guesses on its behalf, no safety nets correcting other safety nets.
 
 ### All context upfront, per conversation
 
@@ -917,7 +1007,7 @@ Called at `addie.py` module import time (before `log_message` is wired up). Fall
 | 11+ | `clip.get_notes_extended(from_pitch, pitch_span, from_time, time_span)` → `MidiNote` objects |
 | 10 | `clip.get_notes(from_time, from_pitch, time_span, pitch_span)` → tuple list |
 
-Returns unified `[{pitch, start, duration, velocity, mute}, ...]` regardless of version.
+Returns unified `[{pitch, start, duration, velocity, mute}, ...]` regardless of version. On Live 11+, `probability` and `velocityDeviation` are added when they differ from the defaults (1.0 and 0).
 
 #### `remove_clip_notes(clip, from_pitch, pitch_span, from_time, time_span)`
 
@@ -936,7 +1026,7 @@ Three-tier cascade:
 | 11.0 | `collections.namedtuple` shim + `clip.add_new_notes()` |
 | 10 | `clip.set_notes()` / `select_all_notes()` + `replace_selected_notes()` |
 
-Returns number of notes written.
+Notes carrying `probability` / `velocityDeviation` pass them to `MidiNoteSpecification`; if that Live build rejects the keywords (TypeError), the note is written without them. Returns number of notes written.
 
 #### `init_control_surface(instance, c_instance)`
 
@@ -1128,8 +1218,8 @@ Example — the track rename rule:
 | `no-chains-via-api` | api-limit | Rack chains are read-only via the LOM |
 | `no-chain-rename-via-api` | api-limit | Chain names are read-only |
 | `no-macro-assignment-via-api` | api-limit | Macro→parameter mappings cannot be created programmatically |
-| `no-samples-in-pads` | api-limit | No file-path sample assignment in Drum Rack, Simpler, or Sampler |
-| `no-move-clip-between-tracks` | api-limit | Clips are track-local — no cross-track move/copy |
+| `samples-via-simpler-only` | api-limit | Samples load by path only into an existing Simpler or as audio clips; Sampler has no API; empty pads need copy_pad first |
+| `clip-copy-not-move` | api-limit | copy_clip duplicates a Session clip to another slot/track of the same type; move = copy + delete |
 | `group-tracks-must-be-contiguous` | api-limit | group_tracks fails if selected tracks are not adjacent |
 | `automation-clip-envelopes-only` | api-limit | Automation is per-clip (clip envelopes); no Arrangement lanes, no envelopes on Arrangement clips, no audio fades |
 | `arrangement-positions-in-beats` | api-limit | Arrangement positions are absolute beats; bar N = (N-1)*4 in 4/4 |

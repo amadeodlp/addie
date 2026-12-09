@@ -2,8 +2,9 @@
  * electron/main.js — Addie's Electron entry point.
  */
 
-const { app, BrowserWindow, shell, ipcMain, dialog, utilityProcess } = require('electron');
+const { app, BrowserWindow, shell, ipcMain, dialog, utilityProcess, safeStorage } = require('electron');
 const path = require('path');
+const fs   = require('fs');
 const { execSync } = require('child_process');
 const http = require('http');
 const net  = require('net');
@@ -297,6 +298,39 @@ function createWindow() {
   if (isDev) mainWindow.webContents.openDevTools();
 }
 
+// ─── API KEY SECRET STORE ─────────────────────────────────────────────────────
+//
+// The API key lives encrypted (safeStorage → DPAPI / Keychain) in
+// userData/secret.bin. The backend gets it via ADDIE_API_KEY and sends
+// updates back with process.parentPort ('store-api-key').
+
+function secretPath() { return path.join(app.getPath('userData'), 'secret.bin'); }
+
+function secretStoreAvailable() {
+  try { return !isDev && safeStorage.isEncryptionAvailable(); } catch { return false; }
+}
+
+function readApiKey() {
+  try {
+    const p = secretPath();
+    if (!fs.existsSync(p)) return '';
+    return safeStorage.decryptString(fs.readFileSync(p));
+  } catch (e) {
+    console.error('[electron] Could not decrypt the stored API key:', e.message);
+    return '';
+  }
+}
+
+function writeApiKey(value) {
+  try {
+    const p = secretPath();
+    if (!value) { if (fs.existsSync(p)) fs.unlinkSync(p); return; }
+    fs.writeFileSync(p, safeStorage.encryptString(value), { mode: 0o600 });
+  } catch (e) {
+    console.error('[electron] Could not store the API key:', e.message);
+  }
+}
+
 // ─── BACKEND SERVER ───────────────────────────────────────────────────────────
 
 function startBackendServer(port) {
@@ -305,9 +339,12 @@ function startBackendServer(port) {
   // utilityProcess is Electron's built-in way to run a Node.js child process.
   // Unlike fork(), it works correctly inside packaged asars on all platforms,
   // including Windows where fork() has known module resolution issues.
+  const useSecretStore = secretStoreAvailable();
   serverProcess = utilityProcess.fork(serverPath, [], {
     env: {
       ...process.env,
+      ADDIE_SECRET_STORE: useSecretStore ? '1' : '0',
+      ADDIE_API_KEY:      useSecretStore ? readApiKey() : '',
       ADDIE_ROOT:      path.join(__dirname, '..'),
       ADDIE_RESOURCES: process.resourcesPath || '',
       ADDIE_USER_DATA: app.getPath('userData'),
@@ -315,6 +352,10 @@ function startBackendServer(port) {
       NODE_ENV:        isDev ? 'development' : 'production',
     },
     stdio: 'inherit',
+  });
+
+  serverProcess.on('message', (msg) => {
+    if (useSecretStore && msg && msg.type === 'store-api-key') writeApiKey(String(msg.value || ''));
   });
 
   serverProcess.on('exit', (code) => {
@@ -410,7 +451,6 @@ ipcMain.handle('find-ableton-paths', () => findAbletonPaths());
  * next time it starts (or when the control surface is re-selected).
  */
 function syncInstalledControlSurface() {
-  const fs  = require('fs');
   const src = app.isPackaged
     ? path.join(process.resourcesPath, 'control_surface')
     : path.join(__dirname, '..', 'control_surface');

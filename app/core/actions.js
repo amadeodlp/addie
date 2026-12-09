@@ -28,6 +28,22 @@ const syntax  = require('./actionSyntax');
 // into the wrap-up AND carried into the next turn's prompt (READ RESULTS).
 const READ_COMMANDS = new Set(['get_clip_notes', 'read_automation', 'get_routing_options', 'get_arrangement']);
 
+// Commands whose payload is a JSON object after the first pipe:
+//   clip_edit | {"trackName":"Bass","slotIndex":0,"op":"quantize",...}
+// Used by the creative tools; the bridge receives the object as params.
+const JSON_COMMANDS = new Set(['clip_edit', 'copy_clip', 'set_groove', 'drum_pad', 'rack_variation',
+  'simpler', 'create_audio_clip', 'set_scale', 'capture_midi']);
+
+function _parseJsonPayload(body) {
+  const i = String(body).indexOf('|');
+  const p = JSON.parse(i === -1 ? '{}' : body.slice(i + 1).trim());
+  for (const k of ['trackName', 'targetTrack', 'deviceName', 'rackName']) {
+    if (typeof p[k] === 'string') p[k] = syntax.unesc(p[k]);
+  }
+  for (const k of Object.keys(p)) if (p[k] === null || p[k] === undefined) delete p[k];
+  return p;
+}
+
 // Minimum field count (command included) per command — used to reject
 // malformed LLM retry corrections like "param_set |".
 const MIN_FIELDS = {
@@ -43,6 +59,11 @@ async function executeActions(llmReply, sendToBridge, sendStatus, modelConfig, c
 
   const parsed = blocks.map(body => {
     const parts = syntax.split(body);
+    if (JSON_COMMANDS.has(parts[0])) {
+      let tn = null;
+      try { tn = _parseJsonPayload(body).trackName || null; } catch { /* reported at execution */ }
+      return { body, command: parts[0], trackName: tn };
+    }
     return { body, command: parts[0], trackName: _extractTrackName(parts) };
   });
 
@@ -439,10 +460,14 @@ async function _redirectClipToFreeSlot(parsed, currentIndex, sendToBridge, sendS
 // --- SINGLE ACTION EXECUTOR --------------------------------------------------
 
 function _parseNotes(str) {
+  // pitch:start:duration:velocity[:probability[:velocityDeviation]]
   return String(str || '').split(',').map(s => s.trim()).filter(Boolean).map(n => {
     const p = n.split(':').map(Number);
-    return { pitch: isFinite(p[0]) ? p[0] : 60, start: isFinite(p[1]) ? p[1] : 0,
-             duration: isFinite(p[2]) ? p[2] : 0.25, velocity: isFinite(p[3]) ? p[3] : 100 };
+    const note = { pitch: isFinite(p[0]) ? p[0] : 60, start: isFinite(p[1]) ? p[1] : 0,
+                   duration: isFinite(p[2]) ? p[2] : 0.25, velocity: isFinite(p[3]) ? p[3] : 100 };
+    if (isFinite(p[4])) note.probability = Math.max(0, Math.min(1, p[4]));
+    if (isFinite(p[5])) note.velocityDeviation = Math.max(-127, Math.min(127, p[5]));
+    return note;
   });
 }
 
@@ -455,7 +480,14 @@ async function executeSingleAction(actionBody, sendToBridge, sendStatus) {
 
   let params = {}, trackName = null;
 
-  if (command === 'param_set' && args.length >= 4) {
+  if (JSON_COMMANDS.has(command)) {
+    try {
+      params = _parseJsonPayload(actionBody);
+    } catch (e) {
+      return { success: false, error: `${command}: invalid JSON payload (${e.message})`, command };
+    }
+    trackName = params.trackName || null;
+  } else if (command === 'param_set' && args.length >= 4) {
     trackName = args[0];
     params = { trackName, deviceName: args[1], paramName: args[2], value: args.slice(3).join(' ').trim() };
   } else if (command === 'param_set_inner' && args.length >= 4) {
@@ -683,7 +715,7 @@ async function executeSingleAction(actionBody, sendToBridge, sendStatus) {
 
   try {
     const timeout = (command === 'browser_insert' || command === 'create_track') ? 15000
-      : (command === 'set_clip_notes' || command === 'arrangement_create_midi_clip') ? 12000 : 8000;
+      : ['set_clip_notes', 'arrangement_create_midi_clip', 'simpler', 'create_audio_clip'].includes(command) ? 12000 : 8000;
     const result = await sendToBridge(command, params, timeout);
 
     // Read-back verification for set_clip_notes
@@ -826,7 +858,7 @@ async function analyzeAndCorrectAction(actionBody, errorMsg, sendToBridge, model
 
 // Commands whose first argument is NOT a track name.
 const NO_TRACK_COMMANDS = ['create_scene', 'set_tempo', 'set_loop', 'set_time_signature',
-  'create_return', 'set_locator', 'get_arrangement', 'save_note'];
+  'create_return', 'set_locator', 'get_arrangement', 'save_note', ...JSON_COMMANDS];
 
 function _extractTrackName(parts) {
   const command = parts[0];
@@ -885,4 +917,4 @@ function _formatReadData(command, r) {
   return out.length > MAX ? out.slice(0, MAX) + ` … [truncated, ${out.length} chars total]` : out;
 }
 
-module.exports = { executeActions, READ_COMMANDS };
+module.exports = { executeActions, READ_COMMANDS, JSON_COMMANDS };

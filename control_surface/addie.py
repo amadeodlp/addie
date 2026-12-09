@@ -85,6 +85,13 @@ class Addie(ControlSurface):
             # Update heartbeat so the HTTP server can detect if we stop running
             self._server.update_heartbeat()
 
+            # Level measurement window (measure_levels): sample meters every tick
+            try:
+                from .handlers_creative import meter_tick
+                meter_tick(self.song())
+            except Exception as e:
+                logger.error('meter_tick failed: {}'.format(e))
+
             with self._queue_lock:
                 batch = self._command_queue[:COMMANDS_PER_TICK]
                 del self._command_queue[:COMMANDS_PER_TICK]
@@ -132,6 +139,11 @@ class Addie(ControlSurface):
             handle_get_arrangement, handle_arrangement_place_clip,
             handle_arrangement_create_midi_clip, handle_arrangement_delete_clip,
             handle_set_locator,
+        )
+        from .handlers_creative import (
+            handle_clip_edit, handle_copy_clip, handle_get_grooves, handle_set_groove,
+            handle_drum_pad, handle_rack_variation, handle_simpler, handle_create_audio_clip,
+            handle_set_scale, handle_capture_midi, meter_start, meter_result,
         )
 
         song = self.song()
@@ -193,6 +205,18 @@ class Addie(ControlSurface):
             'arrangement_create_midi_clip': lambda p: handle_arrangement_create_midi_clip(song, p),
             'arrangement_delete_clip':     lambda p: handle_arrangement_delete_clip(song, p),
             'set_locator':       lambda p: handle_set_locator(song, p),
+            'clip_edit':         lambda p: handle_clip_edit(song, p),
+            'copy_clip':         lambda p: handle_copy_clip(song, p),
+            'get_grooves':       lambda p: handle_get_grooves(song, p),
+            'set_groove':        lambda p: handle_set_groove(song, p),
+            'drum_pad':          lambda p: handle_drum_pad(song, p),
+            'rack_variation':    lambda p: handle_rack_variation(song, p),
+            'simpler':           lambda p: handle_simpler(song, p),
+            'create_audio_clip': lambda p: handle_create_audio_clip(song, p),
+            'set_scale':         lambda p: handle_set_scale(song, p),
+            'capture_midi':      lambda p: handle_capture_midi(song, p),
+            'meter_start':       lambda p: meter_start(song, p),
+            'meter_result':      lambda p: meter_result(song, p),
         }
 
         handler = handlers.get(command)

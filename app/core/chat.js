@@ -12,17 +12,18 @@
  * PIPELINE (per message):
  *   1. Sync / self-heal
  *   2. RAG retrieval
- *   3. reason() — semantic track resolution
- *   4. Name-match — deterministic track mention detection
- *   5. fetchTrackDetails for targeted tracks + get_clips + get_arrangement
- *   6. Main LLM call (history selected by character budget, read results from
- *      the previous turn injected, truncation detected and handled)
- *   7. Confirmation gate → execution → wrap-up (results persisted to the log)
+ *   3. Name-match — deterministic track mention detection
+ *   4. fetchTrackDetails for mentioned tracks + get_clips + get_arrangement
+ *   5. Main LLM call. Tools mode (default): native tool calling loop — read
+ *      tools run immediately, write tools become a confirmable plan. Legacy
+ *      mode: ```action blocks. History selected by character budget, read
+ *      results from the previous turn injected, truncation handled.
+ *   6. Confirmation gate → execution → wrap-up (results persisted to the log)
  */
 
 const { getSession, fetchSession, snapshot: _snapshot, getFullSnapshot, fetchTrackDetails,
         invalidateBrowser, fetchBrowser, resetAll, formatSessionForPrompt } = require('./sync');
-const { reason } = require('../intelligence/reasoning');
+const tools = require('./tools');
 const { newConvId, createConversation, listConversations, appendChat, readChatLog, flushChat,
         updateSessionFromSync } = require('../state/context');
 const { chat } = require('../services/llm');
@@ -133,12 +134,12 @@ async function handleChat(userMessage, ws, deps) {
   try { ragChunks = await retrieve(buildRagQuery(userMessage, []), 5); }
   catch (e) { console.warn('[rag] Retrieval failed:', e.message); }
 
-  // ── Step 3: Semantic track resolution ────────────────────────────────────
-  const needs = await reason(userMessage,
-    { session, recentMessages: priorMessages.slice(-8), ragContext: formatForPrompt(ragChunks) }, config.model);
-  console.log('[chat] reason():', JSON.stringify(needs));
+  // Tools mode (default): the model reads what it needs through read tools.
+  // Legacy mode (config.model.legacyActions, or a provider without function
+  // calling): the old text action blocks with the full snapshot in the prompt.
+  let useTools = !config.model?.legacyActions;
 
-  // ── Step 4: Deterministic name-match ─────────────────────────────────────
+  // ── Step 3: Deterministic name-match ─────────────────────────────────────
   let mentionedTracks = [];
   if (session?.tracks?.length) {
     const msg = userMessage.toLowerCase();
@@ -148,7 +149,7 @@ async function handleChat(userMessage, ws, deps) {
       return msg.includes(name) || (stripped.length > 2 && msg.includes(stripped));
     }).map(t => t.name);
   }
-  const allTargetTracks = [...new Set([...(needs.tracks || []), ...mentionedTracks])].slice(0, 8);
+  const allTargetTracks = [...new Set(mentionedTracks)].slice(0, 8);
 
   // ── Step 5: Fresh reads ───────────────────────────────────────────────────
   let trackDetails = [];
@@ -180,7 +181,7 @@ async function handleChat(userMessage, ws, deps) {
     }
 
     // Clip layout and Arrangement for ALL tracks — slot choice and placement
-    // must never depend on which tracks reason() happened to pick.
+    // must never depend on which tracks the message happened to mention.
     try { clipData = await sendToBridge('get_clips', {}, 8000); }
     catch (e) { console.warn('[chat] Clip fetch failed (non-fatal):', e.message); }
     try {
@@ -189,9 +190,10 @@ async function handleChat(userMessage, ws, deps) {
     } catch (e) { console.warn('[chat] Arrangement fetch failed (non-fatal):', e.message); }
   }
 
-  // Full snapshot fills in every track not fetched this turn.
+  // Legacy mode: the full snapshot fills in every track not fetched this turn.
+  // Tools mode keeps the prompt light — the model calls get_track_details.
   const fullSnap = getFullSnapshot();
-  if (fullSnap?.tracks?.length) {
+  if (!useTools && fullSnap?.tracks?.length) {
     const fetchedNames = new Set(trackDetails.map(t => t.name.toLowerCase()));
     trackDetails = [...trackDetails, ...fullSnap.tracks.filter(t => !fetchedNames.has(t.name.toLowerCase()))];
   }
@@ -210,19 +212,40 @@ async function handleChat(userMessage, ws, deps) {
   _lastReads.delete(convId);
 
   const freshDetailNames = new Set(trackDetails.map(t => t.name.toLowerCase()));
-  const systemPrompt = buildSystemPrompt({
+  const promptArgs = {
     project, session, trackDetails, ragChunks, clipData, arrangementData, freshDetailNames, readResults,
     deviceChanges: Object.keys(deviceChanges).length ? deviceChanges : null,
-  });
+  };
 
   const messages = [..._selectHistory(priorMessages), { role: 'user', content: userMessage }];
   const llmArgs  = { apiKey: config.model.apiKey, baseURL: config.model.endpoint, modelId: config.model.modelId };
 
-  let result = await chat({ ...llmArgs, messages, systemPrompt, maxTokens: MAIN_MAX_TOKENS });
+  let result = null;
+  if (useTools) {
+    result = await _runToolLoop({
+      llmArgs, messages, systemPrompt: buildSystemPrompt({ ...promptArgs, mode: 'tools' }),
+      ctx: { sendToBridge, clipData, beatsPerBar: clipData?.signature?.[0] || 4, status: (text) => send(ws, { type: 'status', text }) },
+    });
+    if (result.toolsUnsupported) {
+      console.warn('[chat] Provider rejected tools — falling back to text actions for this turn.');
+      useTools = false;
+      if (fullSnap?.tracks?.length) {
+        const fetchedNames = new Set(trackDetails.map(t => t.name.toLowerCase()));
+        promptArgs.trackDetails = [...trackDetails, ...fullSnap.tracks.filter(t => !fetchedNames.has(t.name.toLowerCase()))];
+      }
+      result = null;
+    }
+  }
 
-  // Truncated reply: retry once asking for a smaller batch. A reply that was
-  // cut off is never executed — its last action block may be missing or partial.
-  if (!result.error && result.truncated) {
+  let systemPrompt = null;
+  if (!result) {
+    systemPrompt = buildSystemPrompt({ ...promptArgs, mode: 'legacy' });
+    result = await chat({ ...llmArgs, messages, systemPrompt, maxTokens: MAIN_MAX_TOKENS });
+  }
+
+  // Truncated reply (legacy text actions): retry once asking for a smaller
+  // batch. A reply that was cut off is never executed.
+  if (!useTools && !result.error && result.truncated) {
     console.warn('[chat] Main reply truncated — retrying with a smaller-batch instruction.');
     send(ws, { type: 'status', text: 'Reply too long — splitting the work...' });
     const retry = await chat({
@@ -250,10 +273,10 @@ async function handleChat(userMessage, ws, deps) {
         return { command: parts[0], args: parts.slice(1).join(' | ') };
       });
 
-      if (planText) {
-        appendChat(project, convId, 'assistant', planText);
-        send(ws, { type: 'chat', role: 'assistant', text: planText, provider: result.provider });
+      if (planText || result.readLog) {
+        appendChat(project, convId, 'assistant', (planText || '(plan)') + _readsLogBlock(result.readLog));
       }
+      if (planText) send(ws, { type: 'chat', role: 'assistant', text: planText, provider: result.provider });
       flushChat(project, convId);
 
       _pendingActions.set(convId, { llmReply: safeText, planText, ws, deps, userMessage, project, convId, proposedAt: Date.now() });
@@ -264,7 +287,7 @@ async function handleChat(userMessage, ws, deps) {
 
   // Simple reply (no actions). Never show raw action syntax in a bubble.
   const replyText = (result.error ? result.text : syntax.stripIncompleteBlock(result.text).text.trim()) || '…';
-  appendChat(project, convId, 'assistant', replyText);
+  appendChat(project, convId, 'assistant', replyText + _readsLogBlock(result.readLog));
   flushChat(project, convId);
   send(ws, { type: 'chat', role: 'assistant', text: replyText, provider: result.provider });
 
@@ -296,6 +319,105 @@ function _formatResultLines(actions) {
     if (a.retrySkipped) return `  [${i+1}] ✗ FAILED (no fix found): ${short} — ${a.error}`;
     return `  [${i+1}] ✗ FAILED: ${short} — ${a.error}`;
   });
+}
+
+// ── Tool loop ─────────────────────────────────────────────────────────────────
+
+const TOOL_LOOP_MAX_STEPS = 8;
+const TOOL_RESULT_MAX     = 12000;
+
+/**
+ * Run the model with native tools.
+ * - Read tools execute immediately; their results go back to the model and
+ *   the loop continues (up to TOOL_LOOP_MAX_STEPS model calls).
+ * - When the model calls write tools, the loop stops: the writes are turned
+ *   into action bodies and returned as fenced ```action blocks appended to
+ *   the model's text, so the confirmation gate and the executor downstream
+ *   work exactly as for text actions.
+ * - Write calls made in the same step as reads are deferred (the model is told
+ *   to re-issue them after seeing the data).
+ * Returns { text, provider, error, toolsUnsupported, readLog }.
+ */
+async function _runToolLoop({ llmArgs, messages, systemPrompt, ctx }) {
+  const schemas = tools.toolSchemas();
+  const convo   = [...messages];
+  const readLog = [];
+  let last = null;
+
+  for (let step = 0; step < TOOL_LOOP_MAX_STEPS; step++) {
+    const res = await chat({ ...llmArgs, messages: convo, systemPrompt, maxTokens: MAIN_MAX_TOKENS, tools: schemas });
+    if (res.error) return res;
+    last = res;
+
+    const calls  = res.toolCalls || [];
+    const reads  = calls.filter(c => tools.getTool(c.name)?.kind === 'read');
+    const writes = calls.filter(c => tools.getTool(c.name)?.kind === 'write');
+    const unknown = calls.filter(c => !tools.getTool(c.name));
+
+    if (!calls.length) {
+      return { text: res.text, provider: res.provider, readLog, truncated: res.truncated };
+    }
+
+    // Truncated tool arguments are never executed.
+    if (res.truncated || calls.some(c => c.invalid)) {
+      return {
+        text: `${res.text ? res.text + '\n\n' : ''}⚠ The reply was cut off by the output limit, so nothing was executed. Ask for the work in smaller parts.`,
+        provider: res.provider, readLog,
+      };
+    }
+
+    if (!reads.length && !unknown.length) {
+      // Only writes → build the plan.
+      const bodies = [];
+      const errors = [];
+      for (const c of writes) {
+        try { bodies.push(...tools.getTool(c.name).toBodies(c.args || {}, ctx)); }
+        catch (e) { errors.push(`${c.name}: ${e.message}`); }
+      }
+      if (errors.length && !bodies.length) {
+        // Nothing valid to propose — let the model see why and try again.
+        convo.push(res.assistantMessage);
+        for (const c of writes) convo.push({ role: 'tool', tool_call_id: c.id, content: `Not proposed: ${errors.join('; ')}` });
+        continue;
+      }
+      const note = errors.length ? `\n\n⚠ Some calls could not be prepared: ${errors.join('; ')}` : '';
+      const blocks = bodies.map(b => '```action\n' + b + '\n```').join('\n');
+      return { text: `${(res.text || '').trim()}${note}\n\n${blocks}`, provider: res.provider, readLog };
+    }
+
+    // Reads present: execute them, defer writes, loop.
+    convo.push(res.assistantMessage);
+    for (const c of calls) {
+      const tool = tools.getTool(c.name);
+      let content;
+      if (!tool) {
+        content = `Unknown tool "${c.name}".`;
+      } else if (tool.kind === 'write') {
+        content = 'Deferred: not executed because it was requested together with read tools. Re-issue it after reviewing the data, if still needed.';
+      } else {
+        ctx.status?.(`Reading: ${c.name.replace(/_/g, ' ')}…`);
+        try {
+          content = await tool.run(c.args || {}, ctx);
+        } catch (e) {
+          content = `Error: ${e.message}`;
+        }
+        content = String(content ?? '');
+        if (content.length > TOOL_RESULT_MAX) content = content.slice(0, TOOL_RESULT_MAX) + ' …[truncated]';
+        readLog.push(`• ${c.name} ${JSON.stringify(c.args || {})}\n${content.slice(0, 2500)}`);
+      }
+      convo.push({ role: 'tool', tool_call_id: c.id, content });
+    }
+  }
+
+  return { text: (last?.text || '') + '\n\n⚠ Stopped after too many read steps — ask again more specifically.', provider: last?.provider, readLog };
+}
+
+/** Hidden log block with what the read tools returned this turn. */
+function _readsLogBlock(readLog) {
+  if (!readLog?.length) return '';
+  let s = readLog.join('\n\n');
+  if (s.length > LOG_RESULTS_MAX) s = s.slice(0, LOG_RESULTS_MAX) + '\n… [truncated]';
+  return `\n\n\`\`\`results\nREADS THIS TURN:\n${s}\n\`\`\``;
 }
 
 function _formatReadBlock(actions) {
@@ -334,7 +456,7 @@ function hasPendingActions(convId) { return _pendingActions.has(convId); }
 // prefix. Pass 2 (LLM): only when track names remain genuinely unresolved.
 
 const NO_TRACK_COMMANDS = ['create_scene', 'set_tempo', 'set_loop', 'set_time_signature', 'create_return',
-                           'set_locator', 'get_arrangement', 'save_note', 'create_track'];
+                           'set_locator', 'get_arrangement', 'save_note', 'create_track', ...require('./actions').JSON_COMMANDS];
 
 async function _reviewPlanBeforeExecution({ llmReply, userMessage, freshTier1, modelConfig }) {
   const freshTracks = freshTier1?.tracks || [];

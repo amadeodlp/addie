@@ -1,7 +1,3 @@
-// This file has been split into:
-//   intelligence/reasoning.js  — reason() pre-call
-//   intelligence/annotation.js — annotateSession()
-// This stub exists only to prevent require() errors from unmigrated code.
-const { reason } = require('./intelligence/reasoning');
+// Re-export of intelligence/annotation.js for older require() paths.
 const { annotateSession } = require('./intelligence/annotation');
-module.exports = { reason, annotateSession };
+module.exports = { annotateSession };

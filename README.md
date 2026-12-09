@@ -74,21 +74,24 @@ On first launch, the onboarding wizard will:
 ```
 app/
 ├── server.js              ← HTTP routes, WebSocket, bridge, startup
-├── config.js              ← Config load/save with deep merge
+├── config.js              ← Config load/save; API key kept in the OS keychain (safeStorage)
 ├── core/
-│   ├── chat.js            ← Pipeline orchestration, action confirmation gate
+│   ├── chat.js            ← Pipeline orchestration, tool loop, action confirmation gate
+│   ├── tools.js           ← Tool registry: read tools run now, write tools become a confirmable plan
 │   ├── actions.js         ← Action execution with per-action track re-read
 │   ├── actionSyntax.js    ← Action parsing, name escaping, truncation helpers
 │   ├── prompt.js          ← System prompt construction
 │   ├── sync.js            ← Session state: fetchSession, fetchTrackDetails, browser
 │   └── constraints.js     ← Single source of truth for all Ableton behavioral rules
 ├── intelligence/
-│   ├── reasoning.js       ← reason() — semantic track resolution
+│   ├── musicAnalysis.js   ← Key and chord detection from MIDI notes
 │   ├── annotation.js      ← annotateSession() — LLM device analysis at sync time
 │   └── translator.js      ← Deterministic role/flag inference
 ├── services/
 │   ├── bridge.js          ← Python bridge watchdog + heartbeat
-│   ├── llm.js             ← Unified LLM interface (OpenAI-compatible)
+│   ├── llm.js             ← Unified LLM interface (OpenAI-compatible, native tool calling)
+│   ├── bridgeToken.js     ← Shared secret that authenticates calls to the Python bridge
+│   ├── sampleLibrary.js   ← Audio file index for sample search
 │   └── rag.js             ← RAG retrieval (manages Python subprocess)
 ├── state/
 │   ├── context.js         ← Projects, conversations, knowledge, session.md
@@ -106,7 +109,8 @@ control_surface/
 ├── __init__.py    ← Ableton entry point (create_instance)
 ├── addie.py       ← ControlSurface class, command queue, dispatch
 ├── server.py      ← HTTP server on :3001, Future-based sync protocol, heartbeat
-├── handlers.py    ← Live API implementations (50+ commands)
+├── handlers.py    ← Live API: session, devices, tracks, mixer, clips, automation, Arrangement
+├── handlers_creative.py ← Clip editing, grooves, drum pads, rack variations, Simpler, scale, metering
 ├── compat.py      ← Cross-version shims: Live 11/12, Windows/macOS
 └── logger.py      ← [Addie] prefixed log_message wrapper
 ```
@@ -124,7 +128,7 @@ control_surface/
 | Port | Purpose |
 |---|---|
 | 3000 | Addie UI + backend (Express + WebSocket) |
-| 3001 | Python control surface (inside Ableton) |
+| 3001 | Python control surface (inside Ableton) — requires the token in `~/.addie/bridge-token` |
 
 
 ---
@@ -146,9 +150,9 @@ On the first message after opening a conversation, Addie reads the following fro
 Every message re-reads from Live:
 - **Session overview** — tempo, mixer, routing and every track's device chain
 - **Clip layout** (Session View) and the **Arrangement** (clips + locators) for all tracks
-- **Device parameters** for the tracks you're talking about (semantic reasoning + name matching); every other track uses the full snapshot, which is re-read automatically after structural changes
+- **Device parameters** for the tracks you mention by name
 
-MIDI notes and automation envelopes are read on demand (`get_clip_notes`, `read_automation`); their data comes back to Addie on the next turn.
+Everything else Addie reads on demand with tools, in the same turn: device parameters of other tracks, MIDI notes (with the detected key and chords), automation envelopes, routing options, installed devices, samples on disk, the groove pool, and live output levels while the song plays.
 
 ### Arrangement View
 
@@ -156,7 +160,7 @@ Addie writes notes and automation into Session clips and builds the Arrangement 
 
 ## How action batches work
 
-The LLM proposes a batch of actions. The producer confirms. Then they execute in order.
+Addie uses native tool calling. Read tools run immediately; write tools are collected into a plan the producer confirms, and then they execute in order. Providers without tool support fall back to text action blocks automatically.
 
 **Device addressing is name-based** — actions reference devices by name (`delete_device | Kick | Pro-Q 3`), not by numeric index. The Python bridge resolves names at execution time, so deleting a device mid-batch never silently corrupts the indices of subsequent actions. Inner devices inside Racks are addressed by `deviceName` + `innerDeviceName`. When a Rack has multiple parallel chains and both contain a device with the same name, `chainName` disambiguates — e.g. targeting the "Compressor" in the "High" chain vs. the "Low" chain.
 
@@ -192,6 +196,7 @@ npm run build:mac   # macOS .dmg
 
 ```bash
 npm run dev         # Opens with DevTools
+npm test            # Node + Python bridge tests (also run in CI on every push)
 ```
 
 Log output from the Python control surface goes to Ableton's `Log.txt`:

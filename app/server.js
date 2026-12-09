@@ -27,6 +27,8 @@ const bridge    = require('./services/bridge');
 const rag       = require('./services/rag');
 const presets   = require('./plugins/presets');
 const abletonOptions = require('./plugins/abletonOptions');
+const { getBridgeToken } = require('./services/bridgeToken');
+const BRIDGE_TOKEN = getBridgeToken();
 const { handleChat, confirmActions, cancelActions, initConversation, resetConversation } = require('./core/chat');
 
 // All chat-pipeline work (messages, confirmations, cancellations) runs through
@@ -354,7 +356,11 @@ function sendToBridge(command, params, timeoutMs = 8000) {
       `${BRIDGE_ORIGIN}/api/bridge/command`,
       {
         method:  'POST',
-        headers: { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(body) },
+        headers: {
+          'Content-Type':   'application/json',
+          'Content-Length': Buffer.byteLength(body),
+          ...(BRIDGE_TOKEN ? { 'X-Addie-Token': BRIDGE_TOKEN } : {}),
+        },
         timeout: timeoutMs,
       },
       (res) => {

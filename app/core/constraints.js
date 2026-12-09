@@ -160,17 +160,17 @@ const API_LIMITS = [
   },
 
   {
-    id: 'no-samples-in-pads',
-    summary: 'Cannot load samples into Drum Rack pads, Simpler, or Sampler by file path. The LOM has no sample assignment API.',
+    id: 'samples-via-simpler-only',
+    summary: 'Samples load by file path only into an existing Simpler (replace_sample) or as audio clips. Sampler has no sample API; a Drum Rack pad needs a Simpler inside its chain.',
     runtimeKey: null,
-    promptText: `NO SAMPLE LOADING BY PATH: Addie cannot load audio files into Drum Rack pads, Simpler, or Sampler. The LOM has no file-path-based sample assignment API. If the producer wants a specific drum sound, offer to load a preconfigured Drum Rack or Simpler preset from INSTALLED DEVICES that already has the sample loaded. Check INSTALLED DEVICES first before saying nothing is available.`,
+    promptText: `SAMPLES: Addie loads an audio file by path into an existing Simpler (simpler load_sample, which uses Simpler.replace_sample) or as an audio clip (create_audio_clip). Find files with search_samples first; never invent paths. Sampler has no sample-loading API. A Drum Rack pad can only receive a sample if its chain already contains a Simpler — to fill an empty pad, copy a pad that has one (drum_pad copy_pad) and then replace its sample.`,
   },
 
   {
-    id: 'no-move-clip-between-tracks',
-    summary: 'Clips are track-local in the LOM. Cannot move or copy a clip from one track to another.',
+    id: 'clip-copy-not-move',
+    summary: 'Session clips can be copied to another slot or track (copy_clip). There is no move: delete the source afterwards if needed.',
     runtimeKey: null,
-    promptText: `NO CROSS-TRACK CLIP MOVES: Addie cannot move or copy clips between tracks. Clips are track-local in the LOM — there is no API to transfer a clip from one track to another. If the producer needs a clip on a different track, they must duplicate the track or manually drag the clip in Live.`,
+    promptText: `CLIP COPY, NOT MOVE: copy_clip duplicates a Session clip into another slot, on the same or another track of the same type (MIDI→MIDI, audio→audio). There is no move — to move, copy and then delete the source clip. Arrangement clips are placed from Session clips with arrangement_place_clip.`,
   },
 
   {

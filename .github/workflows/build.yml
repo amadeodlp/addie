@@ -2,13 +2,43 @@ name: Build
 
 on:
   push:
+    branches:
+      - master
     tags:
       - 'v*'
+  pull_request:
 
 jobs:
 
+  # ─── Tests — run on every push/PR; builds need them green ───────────────────
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install Node dependencies
+        run: npm ci --ignore-scripts
+
+      - name: Node tests
+        run: npm run test:node
+
+      - name: Python bridge tests
+        run: npm run test:python
+
   # ─── macOS — DMG ────────────────────────────────────────────────────────────
   build-mac:
+    needs: test
+    if: startsWith(github.ref, 'refs/tags/v')
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
@@ -74,6 +104,8 @@ jobs:
 
   # ─── Windows — build unsigned EXE ───────────────────────────────────────────
   build-win:
+    needs: test
+    if: startsWith(github.ref, 'refs/tags/v')
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4

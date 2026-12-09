@@ -95,16 +95,24 @@ def get_clip_notes(clip):
             from_pitch=0, pitch_span=128,
             from_time=0,  time_span=clip.length,
         )
-        return [
-            {
+        out = []
+        for note in notes_raw:
+            d = {
                 'pitch':    note.pitch,
                 'start':    note.start_time,
                 'duration': note.duration,
                 'velocity': note.velocity,
                 'mute':     note.mute,
             }
-            for note in notes_raw
-        ]
+            # Live 11+ per-note expression — included only when non-default
+            prob = getattr(note, 'probability', 1.0)
+            vdev = getattr(note, 'velocity_deviation', 0.0)
+            if prob is not None and prob < 1.0:
+                d['probability'] = round(float(prob), 3)
+            if vdev:
+                d['velocityDeviation'] = round(float(vdev), 2)
+            out.append(d)
+        return out
     except AttributeError:
         pass  # Live 10 — fall through to legacy API
     except Exception as e:
@@ -187,6 +195,7 @@ def set_clip_notes(clip, notes_data, clear_existing=False):
         remove_clip_notes(clip)  # uses compat shim above
 
     note_tuples = []
+    expression  = []   # per-note (probability, velocity_deviation) — Live 11.1+ only
     for n in notes_data:
         pitch    = max(0, min(127, int(n.get('pitch', 60))))
         start    = float(n.get('start', 0.0))
@@ -194,18 +203,29 @@ def set_clip_notes(clip, notes_data, clear_existing=False):
         velocity = max(0, min(127, float(n.get('velocity', 100))))
         mute     = bool(n.get('mute', False))
         note_tuples.append((pitch, start, duration, velocity, mute))
+        prob = n.get('probability')
+        vdev = n.get('velocityDeviation')
+        expression.append((
+            None if prob is None else max(0.0, min(1.0, float(prob))),
+            None if vdev is None else max(-127.0, min(127.0, float(vdev))),
+        ))
 
     # Try add_new_notes (Live 11.1+)
     try:
         import Live
         NoteSpec = Live.Clip.MidiNoteSpecification
-        specs = [
-            NoteSpec(
-                pitch=t[0], start_time=t[1], duration=t[2],
-                velocity=t[3], mute=t[4],
-            )
-            for t in note_tuples
-        ]
+        specs = []
+        for t, (prob, vdev) in zip(note_tuples, expression):
+            kwargs = dict(pitch=t[0], start_time=t[1], duration=t[2], velocity=t[3], mute=t[4])
+            if prob is not None:
+                kwargs['probability'] = prob
+            if vdev is not None:
+                kwargs['velocity_deviation'] = vdev
+            try:
+                specs.append(NoteSpec(**kwargs))
+            except TypeError:
+                # Expression fields not supported by this Live build — write the plain note
+                specs.append(NoteSpec(pitch=t[0], start_time=t[1], duration=t[2], velocity=t[3], mute=t[4]))
         clip.add_new_notes(tuple(specs))
         return len(specs)
     except (AttributeError, ImportError):

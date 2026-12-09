@@ -200,7 +200,13 @@ async function resolveModel(provider, preferredModelId) {
 
 // ─── MAIN CALL ────────────────────────────────────────────────────────────────
 
-async function chat({ apiKey, baseURL, modelId, messages, systemPrompt, maxTokens = 1024 }) {
+/**
+ * @param {Object}  opts
+ * @param {Array}   [opts.tools]  OpenAI-format tool schemas. When given, the
+ *   result carries `toolCalls: [{ id, name, args, rawArgs, invalid }]` and
+ *   `assistantMessage` (the raw message, to append when looping with tool results).
+ */
+async function chat({ apiKey, baseURL, modelId, messages, systemPrompt, maxTokens = 1024, tools = null }) {
   let provider = detectProvider(apiKey, baseURL);
 
   if (!provider) {
@@ -234,6 +240,7 @@ async function chat({ apiKey, baseURL, modelId, messages, systemPrompt, maxToken
           model,
           max_tokens: maxTokens,
           messages: allMessages,
+          ...(tools?.length ? { tools, tool_choice: 'auto' } : {}),
         });
         break;
       } catch (err) {
@@ -248,6 +255,12 @@ async function chat({ apiKey, baseURL, modelId, messages, systemPrompt, maxToken
 
     const choice       = response.choices?.[0] || {};
     const finishReason = choice.finish_reason || null;
+    const toolCalls = (choice.message?.tool_calls || []).map(tc => {
+      const rawArgs = tc.function?.arguments || '{}';
+      let args = null, invalid = false;
+      try { args = JSON.parse(rawArgs || '{}'); } catch { invalid = true; }
+      return { id: tc.id, name: tc.function?.name, args, rawArgs, invalid };
+    });
     return {
       text:      choice.message?.content || '',
       provider:  provider.name,
@@ -256,9 +269,18 @@ async function chat({ apiKey, baseURL, modelId, messages, systemPrompt, maxToken
       finishReason,
       // 'length' (OpenAI-compatible) / 'max_tokens' (Anthropic) → output was cut
       truncated: finishReason === 'length' || finishReason === 'max_tokens',
+      toolCalls,
+      assistantMessage: toolCalls.length
+        ? { role: 'assistant', content: choice.message?.content || '', tool_calls: choice.message.tool_calls }
+        : null,
     };
   } catch (err) {
     let friendly = friendlyError(err, provider);
+    // Endpoint/model without function calling → caller falls back to text actions.
+    if (tools?.length && /tool|function/i.test(err.message || '') && /(400|422|not support|unsupported|invalid)/i.test(err.message || '')) {
+      console.warn(`[llm] ${provider.name}/${model} rejected tools — caller should fall back: ${err.message}`);
+      return { text: friendly, error: true, toolsUnsupported: true, provider: provider.name };
+    }
     // Unknown model id → list what the endpoint actually serves.
     if (/404/.test(err.message || '') && /model/i.test(err.message || '')) {
       try {

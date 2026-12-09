@@ -39,6 +39,33 @@ except ImportError:
     from SocketServer import ThreadingMixIn  # Python 2 shim
 
 from . import logger
+import os
+
+
+# ─── SHARED-SECRET TOKEN ─────────────────────────────────────────────────────
+#
+# The Addie app writes a random token to ~/.addie/bridge-token on startup and
+# sends it as the X-Addie-Token header on every command. When the file exists,
+# commands without the matching header are rejected — otherwise any web page
+# open in a browser could POST to 127.0.0.1:3001 and drive Live.
+
+_TOKEN_PATH = os.path.join(os.path.expanduser('~'), '.addie', 'bridge-token')
+_token_cache = {'mtime': None, 'value': None}
+
+
+def _expected_token():
+    try:
+        mtime = os.path.getmtime(_TOKEN_PATH)
+    except OSError:
+        return None
+    if _token_cache['mtime'] != mtime:
+        try:
+            with open(_TOKEN_PATH, 'r') as f:
+                _token_cache['value'] = f.read().strip() or None
+            _token_cache['mtime'] = mtime
+        except OSError:
+            return None
+    return _token_cache['value']
 
 
 class _Future:
@@ -99,6 +126,12 @@ class _Handler(BaseHTTPRequestHandler):
     # ── command handling ───────────────────────────────────────────────────────
 
     def _handle_command(self):
+        expected = _expected_token()
+        if expected is not None and self.headers.get('X-Addie-Token', '') != expected:
+            self._read_body()
+            self._json(401, {'error': 'unauthorized'})
+            return
+
         body = self._read_body()
         if body is None:
             self._json(400, {'error': 'empty body'})
@@ -174,7 +207,6 @@ class _Handler(BaseHTTPRequestHandler):
             self.send_response(status)
             self.send_header('Content-Type', 'application/json')
             self.send_header('Content-Length', str(len(body)))
-            self.send_header('Access-Control-Allow-Origin', '*')
             self.end_headers()
             if body:
                 self.wfile.write(body)

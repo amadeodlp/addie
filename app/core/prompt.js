@@ -59,15 +59,18 @@ function _formatBrowserList(list) {
 function buildSystemPrompt(opts) {
   const { project, session, trackDetails = [], ragChunks = [],
           clipData, arrangementData = null, readResults = null, freshDetailNames = new Set(),
-          deviceChanges = null } = opts;
+          deviceChanges = null, mode = 'legacy' } = opts;
+  const toolsMode = mode === 'tools';
 
   const ctx           = context.assembleContext(project, freshDetailNames);
   const browserFmt    = _formatBrowserList(sync.getBrowser());
   const sessionBlock  = sync.formatSessionForPrompt(session);
 
   const devicesBlock = trackDetails.length
-    ? `DEVICE PARAMETERS (all tracks — targeted tracks read fresh this turn, others from initial sync):\n${sync.formatDevicesForPrompt(trackDetails)}`
-    : null;
+    ? (toolsMode
+        ? `DEVICE PARAMETERS (tracks mentioned in this message, read fresh — call get_track_details for any other track):\n${sync.formatDevicesForPrompt(trackDetails)}`
+        : `DEVICE PARAMETERS (all tracks — targeted tracks read fresh this turn, others from initial sync):\n${sync.formatDevicesForPrompt(trackDetails)}`)
+    : (toolsMode ? 'DEVICE PARAMETERS: none loaded this turn — call get_track_details for the tracks you need.' : null);
 
   // Build a device-change summary block when we detected additions/removals
   // on a re-read this turn (i.e. the user added/removed devices between messages).
@@ -115,7 +118,7 @@ function buildSystemPrompt(opts) {
     `Addie's capabilities: (1) Read any track's devices and parameters. (2) Modify any parameter value. (3) Load/delete/move/bypass devices. (4) Create, delete, rename, duplicate, group tracks. (5) Set volume, pan, sends, mute, solo on any track. (6) Set input/output routing. (7) Create/delete return tracks. (8) Control transport (tempo, loop). (9) Create clips, write and READ MIDI notes (get_clip_notes returns the notes to you next turn). (10) Create and read clip automation envelopes. (11) Read Drum Rack pad maps for accurate drum programming. (12) Build the Arrangement: place Session clips (with their envelopes) at bar positions, create MIDI clips directly in the Arrangement, add locators. (13) Save notes to the project (addie-notes.md) or globally (producer.md) with save_note. You have FULL control over Live within these capabilities.`,
     `SESSION OVERVIEW lists every track's device chain. Before loading a device, check that chain — never insert a device that is already there unless the producer asked for a second instance.`,
     ``, constraints.buildConstraintsPrompt(), ``,
-    ``, _buildActionFormat(), ``,
+    ``, toolsMode ? _buildToolsGuidance() : _buildActionFormat(), ``,
     `Bridge: ${bridge.isDetected() ? 'connected' : 'not connected'}`,
     ``, `--- SESSION OVERVIEW ---`, sessionBlock,
   ];
@@ -126,7 +129,7 @@ function buildSystemPrompt(opts) {
   if (arrBlock)     { blocks.push(''); blocks.push(arrBlock); }
   if (readBlock)    { blocks.push(''); blocks.push(readBlock); }
 
-  blocks.push('', `--- INSTALLED DEVICES ---`, browserBlock);
+  if (!toolsMode) blocks.push('', `--- INSTALLED DEVICES ---`, browserBlock);
 
   if (ragBlock) {
     blocks.push('', `--- REFERENCE KNOWLEDGE ---`,
@@ -136,6 +139,25 @@ function buildSystemPrompt(opts) {
 
   blocks.push('', `--- PRODUCER CONTEXT ---`, ctx);
   return blocks.join('\n');
+}
+
+function _buildToolsGuidance() {
+  return `HOW YOU ACT — TOOLS:
+- READ tools (get_track_details, read_clip_notes, search_devices, search_samples, read_automation, get_routing_options, measure_levels, get_grooves) run immediately and return data to you in this same turn. Use them freely to check facts before acting — never guess parameter names, device names, notes or levels.
+- WRITE tools are NOT executed when you call them: they become a plan the producer confirms with one click, then they run in order. Call every write the request needs in one reply, in dependency order (create the track/return → load the device → operate on it).
+- PROPOSE BEFORE ACTING: when the producer asks for advice, analysis or a plan without saying "do it / go / apply / yes / dale / hacelo", answer in text and do not call write tools. A direct instruction ("add X", "set Y", "write a beat") is a request to act.
+- Your text is shown next to the plan. Keep it short: the intent and the musical/technical reasoning in a few sentences. Never list notes, note tables, parameter tables or the contents of your tool calls — the producer sees every call in the UI.
+- A device loaded in this batch has unknown parameters: state what you will set and do it next turn (its parameters become visible then).
+- Loading samples: search_samples gives absolute paths → simpler load_sample (Simpler or a Drum Rack pad that already holds a Simpler) or create_audio_clip.
+- Before writing a part against existing material, read_clip_notes on that material: it returns the detected key and chords — use them instead of assuming.
+- Gain staging, balance, "is it too loud/quiet": ask the producer to press play and call measure_levels; never claim levels you have not measured.
+- Clip slots: only free slots (CLIP LAYOUT "free:"). Arrangement positions in beats: bar N = (N-1)*4 in 4/4. For a whole song structure from scenes use arrange_from_scenes.
+- When the producer asks to remember or document something, call save_note — never ask them to paste it.
+- If a parameter value fails, the error lists valid values/units; do not retry blindly with raw numbers.
+
+PARAMETER VALUES:
+QUANTIZED: the EXACT choice name. CONTINUOUS: display units with unit ("-18 dB", "350 Hz", "2.5 kHz", "40 ms", "1.5 s", "40 %"); labels like "A"/"Auto" work where the display shows them. MIXER: "-6 dB", pan "25L"/"C"/"10R".
+Plug-ins inside a Rack: pass inner_device (the ┗ name) or you will move the Rack macros.`;
 }
 
 function _buildActionFormat() {

@@ -1353,9 +1353,17 @@ def handle_get_clips(song, params):
             'clipSlots': slots,
         })
 
+    scene_names = []
+    try:
+        scene_names = [s.name for s in song.scenes]
+    except Exception:
+        pass
+
     return {
         'tempo':      song.tempo,
+        'signature':  [_safe_get(song, 'signature_numerator', 4), _safe_get(song, 'signature_denominator', 4)],
         'sceneCount': scene_count,
+        'scenes':     scene_names,
         'isPlaying':  song.is_playing,
         'tracks':     tracks_out,
     }
@@ -3077,7 +3085,7 @@ def handle_set_warp_marker(song, params):
         slotIndex:   0,
         warped_time: 1.0,   # beat position in Live timeline (inside clip)
         sample_time: 0.5,   # original position in seconds in the audio file
-        warp_mode:   5,     # optional: 0=Beats,1=Tones,2=Texture,3=Re-Pitch,4=Complex,5=ComplexPro
+        warp_mode:   5,     # optional: 0=Beats,1=Tones,2=Texture,3=Re-Pitch,4=Complex,5=REX,6=Complex Pro
     }
     Any existing marker within 0.001 beats of warped_time is replaced.
     """
