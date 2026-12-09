@@ -2,83 +2,124 @@
  * chat.js — Chat pipeline orchestration.
  *
  * SYNC MODEL:
- *   - Full sync (session + browser + all device details) happens once per server
- *     session, on the first message. Never on startup, never on bridge connect.
- *   - No cache. fetchTrackDetails always reads fresh from Live.
- *   - Session is cleared after structural changes (track create/delete/group).
+ *   - Full sync (session + browser + all device details) once per project per
+ *     app session, on the first message.
+ *   - Every later message self-heals: if the session overview or the full
+ *     device snapshot was invalidated by a structural action, it is re-read
+ *     before the prompt is built — the two caches are checked independently.
+ *   - Clip layout (Session) and Arrangement are read for ALL tracks every turn.
  *
  * PIPELINE (per message):
- *   1. Lazy sync — fetch session + browser + all device details on first message
- *   2. RAG retrieval — per message, ~2ms local vector search
+ *   1. Sync / self-heal
+ *   2. RAG retrieval
  *   3. reason() — semantic track resolution
  *   4. Name-match — deterministic track mention detection
- *   5. fetchTrackDetails — for relevant tracks, uses cache where valid
- *   6. Main LLM call — full context: session + devices + RAG + history
- *   7. Action execution + wrap-up reply
+ *   5. fetchTrackDetails for targeted tracks + get_clips + get_arrangement
+ *   6. Main LLM call (history selected by character budget, read results from
+ *      the previous turn injected, truncation detected and handled)
+ *   7. Confirmation gate → execution → wrap-up (results persisted to the log)
  */
 
-const { getSession, fetchSession, snapshot: _snapshot, getFullSnapshot, fetchTrackDetails, invalidateBrowser, fetchBrowser, resetAll } = require('./sync');
+const { getSession, fetchSession, snapshot: _snapshot, getFullSnapshot, fetchTrackDetails,
+        invalidateBrowser, fetchBrowser, resetAll, formatSessionForPrompt } = require('./sync');
 const { reason } = require('../intelligence/reasoning');
-const { newConvId, createConversation, listConversations, appendChat, readChatLog, flushChat, updateSessionFromSync } = require('../state/context');
+const { newConvId, createConversation, listConversations, appendChat, readChatLog, flushChat,
+        updateSessionFromSync } = require('../state/context');
 const { chat } = require('../services/llm');
 const { isDetected } = require('../services/bridge');
 const { retrieve, formatForPrompt } = require('../services/rag');
 const { executeActions } = require('./actions');
 const { buildSystemPrompt, buildRagQuery, parseChatHistory } = require('./prompt');
 const { extractPreferences } = require('../intelligence/preferences');
+const syntax = require('./actionSyntax');
+
+// History sent to the main LLM call is selected by size, not by count.
+// ~60k chars ≈ 15k tokens: enough for long working sessions, well inside
+// every supported model's context next to the system prompt.
+const HISTORY_CHAR_BUDGET = 60000;
+const MAIN_MAX_TOKENS     = 8192;
+const WRAPUP_MAX_TOKENS   = 1200;
+const LOG_RESULTS_MAX     = 8000;
 
 // Project that has been fully synced this app session.
-// Sync happens lazy on the first handleChat() for a given project.
-// Cleared when the active project changes.
 let _syncedProject = null;
 
 // Pending action confirmations keyed by convId.
-// Each entry: { llmReply, planText, ws, deps, userMessage, project, convId }
 const _pendingActions = new Map();
+
+// Data returned by read commands (get_clip_notes, read_automation, …) in the
+// last executed batch, keyed by convId. Injected into the next turn's prompt
+// once, then cleared.
+const _lastReads = new Map();
+
+// ── History selection ─────────────────────────────────────────────────────────
+
+/**
+ * Keep the most recent messages that fit in the character budget. Error
+ * banners ("⚠ …") and cancellation notices are dropped — they are UI noise,
+ * not conversation.
+ */
+function _selectHistory(messages, budget = HISTORY_CHAR_BUDGET) {
+  const clean = messages.filter(m =>
+    !(m.role === 'assistant' && (/^⚠/.test(m.content) || m.content === 'Actions cancelled.')));
+  const out = [];
+  let used = 0;
+  for (let i = clean.length - 1; i >= 0; i--) {
+    const len = clean[i].content.length;
+    if (used + len > budget && out.length) break;
+    out.unshift(clean[i]);
+    used += len;
+  }
+  // Providers require the first message to be from the user.
+  while (out.length && out[0].role !== 'user') out.shift();
+  // Merge consecutive same-role messages (plan + wrap-up are logged separately).
+  const merged = [];
+  for (const m of out) {
+    const last = merged[merged.length - 1];
+    if (last && last.role === m.role) last.content += '\n\n' + m.content;
+    else merged.push({ ...m });
+  }
+  return merged;
+}
+
+// ── Main entry ────────────────────────────────────────────────────────────────
 
 async function handleChat(userMessage, ws, deps) {
   const { config, saveConfig, sendToBridge, send } = deps;
   const project = config.activeProject;
   let convId    = config.activeConversation;
 
-  // ── Auto-create conversation if none active ────────────────────────────────
   if (!convId) {
     convId = newConvId(project);
     createConversation(project, convId, 'New conversation');
     config.activeConversation = convId;
     saveConfig(config);
-    send(ws, {
-      type:          'conversation_switched',
-      conversation:  convId,
-      conversations: listConversations(project),
-    });
+    send(ws, { type: 'conversation_switched', conversation: convId, conversations: listConversations(project) });
   }
 
+  // A new message supersedes any plan still waiting for confirmation.
+  if (_pendingActions.has(convId)) cancelActions(convId);
+
+  // History is read BEFORE this message is appended (it is passed separately).
+  flushChat(project, convId);
+  const priorMessages = parseChatHistory(readChatLog(project, convId));
   appendChat(project, convId, 'user', userMessage);
 
-  // ── Step 1: Lazy project sync ─────────────────────────────────────────────
-  // Sync runs once per project per app session, on the first message sent to
-  // that project. Switching conversations within the same project does NOT
-  // re-sync. Switching projects clears _syncedProject, triggering a fresh sync.
-  //
-  // Two conditions require a sync here:
-  //   A. This project hasn't been synced yet this session.
-  //   B. A structural action mid-conversation cleared the session cache
-  //      (create/delete/group track). Session is gone but project is the same —
-  //      lightweight recovery: re-fetch session + snapshot only, browser is fine.
-  const sessionGone = _syncedProject === project && !getSession() && isDetected();
-  const needsSync   = _syncedProject !== project || sessionGone;
-
-  if (needsSync && isDetected()) {
-    send(ws, { type: 'status', text: 'Reading session...' });
+  // ── Step 1: Sync / self-heal ─────────────────────────────────────────────
+  if (isDetected()) {
     try {
-      if (sessionGone) {
-        await fetchSession();
-        await _snapshot();
-        console.log('[chat] Session recovered after structural change.');
-      } else {
+      if (_syncedProject !== project) {
+        send(ws, { type: 'status', text: 'Reading session...' });
         await _doSync(project);
         _syncedProject = project;
+      } else {
+        // The overview (tempo, mixer, routing, chains) is cheap — re-read it
+        // every message so manual changes in Live are never stale.
+        await fetchSession();
+        if (!getFullSnapshot()) {
+          send(ws, { type: 'status', text: 'Re-reading devices...' });
+          await _snapshot();
+        }
       }
     } catch (e) {
       console.warn('[chat] Sync failed:', e.message);
@@ -87,106 +128,75 @@ async function handleChat(userMessage, ws, deps) {
 
   const session = getSession();
 
-  // ── Step 2: RAG retrieval ─────────────────────────────────────────────────
-  const recentHistory = parseChatHistory(readChatLog(project, convId)).slice(-8);
-  const ragQuery      = buildRagQuery(userMessage, []);
+  // ── Step 2: RAG ───────────────────────────────────────────────────────────
   let ragChunks = [];
-  try {
-    ragChunks = await retrieve(ragQuery, 5);
-  } catch (e) { console.warn('[rag] Retrieval failed:', e.message); }
+  try { ragChunks = await retrieve(buildRagQuery(userMessage, []), 5); }
+  catch (e) { console.warn('[rag] Retrieval failed:', e.message); }
 
   // ── Step 3: Semantic track resolution ────────────────────────────────────
-  const ragContext = formatForPrompt(ragChunks);
-  const needs      = await reason(userMessage, { session, recentMessages: recentHistory, ragContext }, config.model);
+  const needs = await reason(userMessage,
+    { session, recentMessages: priorMessages.slice(-8), ragContext: formatForPrompt(ragChunks) }, config.model);
   console.log('[chat] reason():', JSON.stringify(needs));
 
   // ── Step 4: Deterministic name-match ─────────────────────────────────────
   let mentionedTracks = [];
   if (session?.tracks?.length) {
     const msg = userMessage.toLowerCase();
-    mentionedTracks = session.tracks
-      .filter(t => {
-        const name     = t.name.toLowerCase();
-        // Strip leading "N-" index prefix and "Addie - " preset prefix so
-        // "trilian" matches "2-Addie - Trilian", "diva" matches "3-Addie - Diva", etc.
-        const stripped = name.replace(/^\d+-/, '').replace(/^addie\s*-\s*/i, '').trim();
-        return msg.includes(name) || (stripped.length > 2 && msg.includes(stripped));
-      })
-      .map(t => t.name);
+    mentionedTracks = session.tracks.filter(t => {
+      const name     = t.name.toLowerCase();
+      const stripped = name.replace(/^\d+-/, '').replace(/^addie\s*-\s*/i, '').trim();
+      return msg.includes(name) || (stripped.length > 2 && msg.includes(stripped));
+    }).map(t => t.name);
   }
+  const allTargetTracks = [...new Set([...(needs.tracks || []), ...mentionedTracks])].slice(0, 8);
 
-  const allTargetTracks = [...new Set([...needs.tracks, ...mentionedTracks])].slice(0, 8);
-
-  // ── Step 5: Fetch device details for relevant tracks ──────────────────────
+  // ── Step 5: Fresh reads ───────────────────────────────────────────────────
   let trackDetails = [];
-  let clipData     = null;
-  // Map of trackName → { added: string[], removed: string[] } for delta reporting
+  let clipData = null, arrangementData = null;
   const deviceChanges = {};
 
-  if (allTargetTracks.length && isDetected()) {
-    // Snapshot device names BEFORE eviction so we can diff after the fresh fetch.
-    const preRefreshDevices = {};
-    if (needs.refresh) {
+  if (isDetected()) {
+    if (allTargetTracks.length) {
+      const preRefreshDevices = {};
       const snap = getFullSnapshot();
       if (snap?.tracks) {
-        const refreshSet = new Set(allTargetTracks.map(n => n.toLowerCase()));
+        const targetSet = new Set(allTargetTracks.map(n => n.toLowerCase()));
         for (const t of snap.tracks) {
-          if (refreshSet.has(t.name.toLowerCase())) {
-            preRefreshDevices[t.name] = (t.devices || []).map(d => d.name);
-          }
+          if (targetSet.has(t.name.toLowerCase())) preRefreshDevices[t.name] = (t.devices || []).map(d => d.name);
         }
-        snap.tracks = snap.tracks.filter(t => !refreshSet.has(t.name.toLowerCase()));
-        console.log('[chat] Snapshot evicted for refresh:', allTargetTracks.join(', '));
       }
-    }
-
-    try {
-      const result = await fetchTrackDetails(allTargetTracks);
-      trackDetails = result.tracks || [];
-      console.log('[chat] Track details:', trackDetails.map(t =>
-        `${t.name}(${(t.devices||[]).length}dev)`).join(', '));
-
-      // Diff device lists to detect additions/removals since last read.
-      if (needs.refresh && Object.keys(preRefreshDevices).length) {
+      try {
+        const result = await fetchTrackDetails(allTargetTracks);
+        trackDetails = result.tracks || [];
         for (const t of trackDetails) {
           const before = preRefreshDevices[t.name];
-          if (!before) continue; // wasn't in snapshot — no basis for diff
-          const after = (t.devices || []).map(d => d.name);
+          if (!before) continue;
+          const after   = (t.devices || []).map(d => d.name);
           const added   = after.filter(n => !before.includes(n));
           const removed = before.filter(n => !after.includes(n));
-          if (added.length || removed.length) {
-            deviceChanges[t.name] = { added, removed };
-            console.log(`[chat] Device changes on "${t.name}": +[${added}] -[${removed}]`);
-          }
+          if (added.length || removed.length) deviceChanges[t.name] = { added, removed };
         }
-      }
-    } catch (e) {
-      console.warn('[chat] Track detail fetch failed:', e.message);
+      } catch (e) { console.warn('[chat] Track detail fetch failed:', e.message); }
     }
 
+    // Clip layout and Arrangement for ALL tracks — slot choice and placement
+    // must never depend on which tracks reason() happened to pick.
+    try { clipData = await sendToBridge('get_clips', {}, 8000); }
+    catch (e) { console.warn('[chat] Clip fetch failed (non-fatal):', e.message); }
     try {
-      clipData = await sendToBridge('get_clips', { trackNames: allTargetTracks }, 8000);
-    } catch (e) {
-      console.warn('[chat] Clip fetch failed (non-fatal):', e.message);
-    }
+      arrangementData = await sendToBridge('get_arrangement', {}, 8000);
+      if (arrangementData?.error) arrangementData = null;
+    } catch (e) { console.warn('[chat] Arrangement fetch failed (non-fatal):', e.message); }
   }
 
-  // Merge full snapshot as a baseline so ALL tracks have device data in the
-  // prompt — not just the ones reason() targeted this turn. Per-turn fetches
-  // for targeted tracks take priority; snapshot fills in everything else.
+  // Full snapshot fills in every track not fetched this turn.
   const fullSnap = getFullSnapshot();
   if (fullSnap?.tracks?.length) {
     const fetchedNames = new Set(trackDetails.map(t => t.name.toLowerCase()));
-    const snapFallback = fullSnap.tracks.filter(t => !fetchedNames.has(t.name.toLowerCase()));
-    if (snapFallback.length) {
-      trackDetails = [...trackDetails, ...snapFallback];
-      console.log('[chat] Snapshot fallback added:', snapFallback.map(t => t.name).join(', '));
-    }
+    trackDetails = [...trackDetails, ...fullSnap.tracks.filter(t => !fetchedNames.has(t.name.toLowerCase()))];
   }
 
-  // Detect plugin install — invalidate browser so next message rescans
-  if (/\b(just installed|new plugin|installed .+ plugin|added .+ vst)\b/i.test(userMessage)) {
-    console.log('[chat] Plugin install detected — browser cache invalidated');
+  if (/\b(just installed|new plugin|installed .+ plugin|added .+ vst|instal[eé] .+ plugin)\b/i.test(userMessage)) {
     invalidateBrowser();
     if (isDetected()) {
       try { await fetchBrowser(); } catch (e) { console.warn('[chat] Browser refresh failed:', e.message); }
@@ -196,86 +206,105 @@ async function handleChat(userMessage, ws, deps) {
   // ── Step 6: Main LLM call ─────────────────────────────────────────────────
   send(ws, { type: 'status', text: 'Thinking...' });
 
+  const readResults = _lastReads.get(convId) || null;
+  _lastReads.delete(convId);
+
   const freshDetailNames = new Set(trackDetails.map(t => t.name.toLowerCase()));
-  const systemPrompt     = buildSystemPrompt({
-    project, session, trackDetails, ragChunks, clipData, freshDetailNames,
+  const systemPrompt = buildSystemPrompt({
+    project, session, trackDetails, ragChunks, clipData, arrangementData, freshDetailNames, readResults,
     deviceChanges: Object.keys(deviceChanges).length ? deviceChanges : null,
   });
 
-  const result = await chat({
-    apiKey:      config.model.apiKey,
-    baseURL:     config.model.endpoint,
-    modelId:     config.model.modelId,
-    messages:    [...recentHistory, { role: 'user', content: userMessage }],
-    systemPrompt,
-    maxTokens:   4096,
-  });
+  const messages = [..._selectHistory(priorMessages), { role: 'user', content: userMessage }];
+  const llmArgs  = { apiKey: config.model.apiKey, baseURL: config.model.endpoint, modelId: config.model.modelId };
 
-  // ── Step 7: Actions + wrap-up ─────────────────────────────────────────────
-  if (!result.error) {
-    const actionBlockMatches = [...result.text.matchAll(/```action\n([\s\S]+?)\n```/g)];
+  let result = await chat({ ...llmArgs, messages, systemPrompt, maxTokens: MAIN_MAX_TOKENS });
 
-    if (actionBlockMatches.length > 0) {
-      const firstActionIdx = result.text.indexOf('```action\n');
-      const planText = result.text.slice(0, firstActionIdx).trim();
-
-      const pendingActions = actionBlockMatches.map(m => {
-        const body  = m[1].trim();
-        const parts = body.includes('|') ? body.split('|').map(s => s.trim()) : body.split(/\s+/);
-        return { command: parts[0], args: parts.slice(1).join(' | '), raw: body };
-      });
-
-      // Send plan text to UI first
-      appendChat(project, convId, 'assistant', planText);
-      send(ws, { type: 'chat', role: 'assistant', text: planText, provider: result.provider });
-
-      // Pause — ask the producer to confirm before executing anything
-      _pendingActions.set(convId, { llmReply: result.text, planText, ws, deps, userMessage, project, convId, proposedAt: Date.now() });
-      send(ws, {
-        type:    'action_pending',
-        actions: pendingActions.map(a => ({ command: a.command, args: a.args })),
-      });
-      return; // resumes via confirmActions() / cancelActions()
+  // Truncated reply: retry once asking for a smaller batch. A reply that was
+  // cut off is never executed — its last action block may be missing or partial.
+  if (!result.error && result.truncated) {
+    console.warn('[chat] Main reply truncated — retrying with a smaller-batch instruction.');
+    send(ws, { type: 'status', text: 'Reply too long — splitting the work...' });
+    const retry = await chat({
+      ...llmArgs, messages, maxTokens: MAIN_MAX_TOKENS,
+      systemPrompt: systemPrompt + '\n\nOUTPUT LIMIT: your previous attempt at this reply exceeded the output limit and was discarded. Keep the explanation to at most 4 short sentences, never restate notes or tables in prose, and emit at most 15 action blocks. If the task needs more, do the first part now and say in one sentence what the next message will do.',
+    });
+    if (!retry.error) result = retry;
+    if (!result.error && result.truncated) {
+      const cut = syntax.stripIncompleteBlock(result.text).text;
+      result = { ...result,
+        text: `${syntax.planTextOf(cut)}\n\n⚠ The reply was cut off by the output limit, so nothing was executed. Ask for the work in smaller parts.`,
+        noExecute: true };
     }
   }
 
-  // Simple reply (no actions)
-  appendChat(project, convId, 'assistant', result.text);
-  flushChat(project, convId);
-  send(ws, { type: 'chat', role: 'assistant', text: result.text, provider: result.provider });
+  // ── Step 7: Actions + wrap-up ─────────────────────────────────────────────
+  if (!result.error && !result.noExecute) {
+    const safeText = syntax.stripIncompleteBlock(result.text).text;
+    const blocks   = syntax.extractBlocks(safeText);
 
-  // Async preference extraction — fire and forget, never blocks the reply
-  extractPreferences(userMessage, result.text, config.model).catch(() => {});
+    if (blocks.length > 0) {
+      const planText = syntax.planTextOf(safeText);
+      const pendingActions = blocks.map(body => {
+        const parts = syntax.splitRaw(body);
+        return { command: parts[0], args: parts.slice(1).join(' | ') };
+      });
+
+      if (planText) {
+        appendChat(project, convId, 'assistant', planText);
+        send(ws, { type: 'chat', role: 'assistant', text: planText, provider: result.provider });
+      }
+      flushChat(project, convId);
+
+      _pendingActions.set(convId, { llmReply: safeText, planText, ws, deps, userMessage, project, convId, proposedAt: Date.now() });
+      send(ws, { type: 'action_pending', actions: pendingActions });
+      return;
+    }
+  }
+
+  // Simple reply (no actions). Never show raw action syntax in a bubble.
+  const replyText = (result.error ? result.text : syntax.stripIncompleteBlock(result.text).text.trim()) || '…';
+  appendChat(project, convId, 'assistant', replyText);
+  flushChat(project, convId);
+  send(ws, { type: 'chat', role: 'assistant', text: replyText, provider: result.provider });
+
+  if (!result.error) extractPreferences(userMessage, replyText, config.model).catch(() => {});
 }
 
 function _formatResultLines(actions) {
   return actions.map((a, i) => {
     const label = a.raw ? `${a.command} | ${a.args}` : a.command;
-    if (a.skipped) {
-      return `  [${i+1}] ⊘ SKIPPED: ${label} — ${a.error}`;
-    }
+    const short = label.length > 160 ? label.slice(0, 160) + '…' : label;
+    if (a.skipped) return `  [${i+1}] ⊘ SKIPPED: ${short} — ${a.error}`;
     if (a.success && a.redirected) {
-      return `  [${i+1}] ↪ ${label}: redirected from slot ${a.originalSlot} → slot ${a.redirectedSlot} (slot was occupied)`;
+      return `  [${i+1}] ↪ ${short}: redirected from slot ${a.originalSlot} → slot ${a.redirectedSlot} (slot was occupied)`;
     }
     if (a.success && a.retried) {
       const detail = a.verified != null ? `${a.verifiedDisplay || a.verified} (raw: ${a.verified})` : a.note || 'done';
       const warn   = a.warning ? ` ⚠ WARNING: ${a.warning}` : '';
-      return `  [${i+1}] ✓ ${label}: ${detail}${warn} [self-corrected — original error: "${a.firstError}", corrected to: "${a.correctedAction}"]`;
+      return `  [${i+1}] ✓ ${short}: ${detail}${warn} [self-corrected — original error: "${a.firstError}", corrected to: "${a.correctedAction}"]`;
     }
     if (a.success) {
-      const detail = a.verified != null ? `${a.verifiedDisplay || a.verified} (raw: ${a.verified})` : a.note || 'done';
+      const detail = a.verified != null ? `${a.verifiedDisplay || a.verified} (raw: ${a.verified})`
+        : a.verifiedDisplay || a.note || 'done';
       const conv   = a.conversion ? ` [${a.conversion}]` : '';
-      const warn   = a.warning ? ` ⚠ WARNING: ${a.warning}` : (a.mismatch ? ` ⚠ MISMATCH: sent value ≠ result` : '');
+      const warn   = a.warning ? ` ⚠ WARNING: ${a.warning}` : (a.mismatch ? ' ⚠ MISMATCH: sent value ≠ result' : '');
       const icon   = (a.warning || a.mismatch) ? '⚠' : '✓';
-      return `  [${i+1}] ${icon} ${label}: ${detail}${conv}${warn}`;
+      return `  [${i+1}] ${icon} ${short}: ${detail}${conv}${warn}`;
     }
-    if (a.retryAction)  return `  [${i+1}] ✗ FAILED (2 attempts): ${label}\n      Attempt 1 error: ${a.error}\n      Retry action: ${a.retryAction}\n      Attempt 2 error: ${a.retryError}`;
-    if (a.retrySkipped) return `  [${i+1}] ✗ FAILED (no fix found): ${label} — ${a.error}`;
-    return `  [${i+1}] ✗ FAILED: ${label} — ${a.error}`;
+    if (a.retryAction)  return `  [${i+1}] ✗ FAILED (2 attempts): ${short}\n      Attempt 1 error: ${a.error}\n      Retry action: ${a.retryAction}\n      Attempt 2 error: ${a.retryError}`;
+    if (a.retrySkipped) return `  [${i+1}] ✗ FAILED (no fix found): ${short} — ${a.error}`;
+    return `  [${i+1}] ✗ FAILED: ${short} — ${a.error}`;
   });
 }
 
-// ── Confirmation gate: called by server.js when user clicks Run/Cancel ────────
+function _formatReadBlock(actions) {
+  const reads = actions.filter(a => a.success && a.readData);
+  if (!reads.length) return null;
+  return reads.map(a => `• ${a.command} | ${a.args}\n${a.readData}`).join('\n\n');
+}
+
+// ── Confirmation gate ─────────────────────────────────────────────────────────
 
 async function confirmActions(convId) {
   const pending = _pendingActions.get(convId);
@@ -291,192 +320,133 @@ function cancelActions(convId) {
   if (!pending) return;
   _pendingActions.delete(convId);
   const { ws, deps, project } = pending;
-  const { send } = deps;
   const msg = 'Actions cancelled.';
   appendChat(project, convId, 'assistant', msg);
   flushChat(project, convId);
-  send(ws, { type: 'chat', role: 'assistant', text: msg });
+  deps.send(ws, { type: 'chat', role: 'assistant', text: msg });
 }
 
-// ── Pre-execution plan review ─────────────────────────────────────────────────
-// Called after user confirmation but before execution. Fetches fresh Tier 1 and
-// asks a cheap LLM call whether the plan is still valid. Returns one of:
-//   { status: 'ok' }                          — proceed as-is
-//   { status: 'adjusted', revisedReply }       — proceed with patched action blocks
-//   { status: 'needs_clarification', message } — cannot safely proceed, tell user
+function hasPendingActions(convId) { return _pendingActions.has(convId); }
 
-async function _reviewPlanBeforeExecution({ llmReply, planText, userMessage, freshTier1, modelConfig }) {
+// ── Pre-execution plan review ─────────────────────────────────────────────────
+// Runs when the producer confirms more than 30 s after the plan was proposed.
+// Pass 1 (deterministic): remap "N-Name" tracks renamed by Ableton by numeric
+// prefix. Pass 2 (LLM): only when track names remain genuinely unresolved.
+
+const NO_TRACK_COMMANDS = ['create_scene', 'set_tempo', 'set_loop', 'set_time_signature', 'create_return',
+                           'set_locator', 'get_arrangement', 'save_note', 'create_track'];
+
+async function _reviewPlanBeforeExecution({ llmReply, userMessage, freshTier1, modelConfig }) {
   const freshTracks = freshTier1?.tracks || [];
   const freshByName = new Map(freshTracks.map(t => [t.name.toLowerCase(), t.name]));
 
-  // ── Pass 1: deterministic name normalization ───────────────────────────────
-  // For each action block, extract the track name and check if it exists in the
-  // current session. If not, try to match by numeric prefix (e.g. "2-Addie - Trilian"
-  // → current track at position 2 regardless of what it's now called).
-  // This covers the common case where Ableton renamed the track between plan and
-  // confirmation. No LLM needed, no user prompt — just silent remapping.
-
-  // Tracks that the plan itself will create — these don't exist in the session yet
-  // by design. Exclude them from unresolved checks so the LLM review doesn't flag
-  // them as missing. create_track and create_return both produce new tracks.
   const plannedCreations = new Set();
-  for (const m of [...llmReply.matchAll(/```action\n([\s\S]+?)\n```/g)]) {
-    const parts = m[1].trim().split('|').map(s => s.trim());
-    const cmd = parts[0];
-    if (cmd === 'create_track' && parts[2]) plannedCreations.add(parts[2].toLowerCase());
-    if (cmd === 'create_return' && parts[1]) plannedCreations.add(parts[1].toLowerCase());
-  }
-  if (plannedCreations.size) {
-    console.log('[chat] Plan will create tracks:', [...plannedCreations].join(', '));
+  for (const body of syntax.extractBlocks(llmReply)) {
+    const parts = syntax.split(body);
+    if (parts[0] === 'create_track' && parts[2]) plannedCreations.add(parts[2].toLowerCase());
+    if (parts[0] === 'create_return' && parts[1]) plannedCreations.add(parts[1].toLowerCase());
   }
 
   let revisedReply = llmReply;
-  const remaps = []; // { from, to } for logging
+  let remapped = false;
 
-  const actionBlocks = [...llmReply.matchAll(/```action\n([\s\S]+?)\n```/g)];
-  for (const match of actionBlocks) {
-    const body  = match[1].trim();
-    const parts = body.includes('|') ? body.split('|').map(s => s.trim()) : body.split(/\s+/);
-    const command   = parts[0];
-    const trackName = ['create_scene', 'set_tempo', 'set_loop', 'set_time_signature'].includes(command)
-      ? null : parts[1];
-    if (!trackName) continue;
-    if (freshByName.has(trackName.toLowerCase())) continue; // still valid
+  for (const body of syntax.extractBlocks(llmReply)) {
+    const parts = syntax.split(body);
+    if (NO_TRACK_COMMANDS.includes(parts[0])) continue;
+    const trackName = parts[1];
+    if (!trackName || freshByName.has(trackName.toLowerCase()) || plannedCreations.has(trackName.toLowerCase())) continue;
 
-    // Extract numeric prefix from the planned track name (e.g. "2" from "2-Addie - Trilian")
-    const prefixMatch = trackName.match(/^(\d+)/);
-    if (!prefixMatch) continue;
-    const prefix = prefixMatch[1];
-
-    // Find the current track at that same numeric position
-    const candidate = freshTracks.find(t => t.name.match(/^(\d+)/) ?. [1] === prefix);
+    const prefix = trackName.match(/^(\d+)/)?.[1];
+    if (!prefix) continue;
+    const candidate = freshTracks.find(t => t.name.match(/^(\d+)/)?.[1] === prefix);
     if (!candidate) continue;
 
-    // Remap: replace this track name in the full reply
-    const escaped = trackName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-    const re = new RegExp(`(\\|\\s*)${escaped}(\\s*\\|)`, 'gi');
-    const nextReply = revisedReply.replace(re, (_, pre, post) => `${pre}${candidate.name}${post}`);
-    if (nextReply !== revisedReply) {
-      remaps.push({ from: trackName, to: candidate.name });
-      revisedReply = nextReply;
+    const escapedOld = syntax.esc(trackName).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const re   = new RegExp(`(\\|\\s*)${escapedOld}(\\s*\\|)`, 'gi');
+    const next = revisedReply.replace(re, (_, pre, post) => `${pre}${syntax.esc(candidate.name)}${post}`);
+    if (next !== revisedReply) {
+      console.log(`[chat] Pre-execution remap: "${trackName}" → "${candidate.name}"`);
+      revisedReply = next;
+      remapped = true;
     }
   }
 
-  if (remaps.length > 0) {
-    for (const r of remaps) {
-      console.log(`[chat] Pre-execution remap: "${r.from}" → "${r.to}" (numeric prefix match)`);
-    }
-    // If all track names resolved, skip the LLM call entirely
-    const stillUnresolved = [...revisedReply.matchAll(/```action\n([\s\S]+?)\n```/g)].some(m => {
-      const parts = m[1].trim().split('|').map(s => s.trim());
-      const cmd = parts[0];
-      if (['create_scene', 'set_tempo', 'set_loop', 'set_time_signature'].includes(cmd)) return false;
-      const tn = parts[1];
-      return tn && !freshByName.has(tn.toLowerCase()) && !plannedCreations.has(tn.toLowerCase());
-    });
-    if (!stillUnresolved) return { status: 'adjusted', revisedReply, reason: remaps.map(r => `"${r.from}" → "${r.to}"`).join(', ') };
-  }
+  const unresolved = syntax.extractBlocks(revisedReply).some(body => {
+    const parts = syntax.split(body);
+    if (NO_TRACK_COMMANDS.includes(parts[0])) return false;
+    const tn = parts[1];
+    return tn && !freshByName.has(tn.toLowerCase()) && !plannedCreations.has(tn.toLowerCase());
+  });
+  const settled = remapped ? { status: 'adjusted', revisedReply } : { status: 'ok' };
+  if (!unresolved) return settled;
 
-  // ── Pass 2: LLM review for anything genuinely ambiguous ───────────────────
-  // Only runs if there are still unresolved track names after the deterministic pass.
-  const currentTracks = freshTracks.map(t => `${t.name} (${t.type})`).join(', ');
-  const remainingBlocks = [...revisedReply.matchAll(/```action\n([\s\S]+?)\n```/g)]
-    .map(m => m[1].trim()).join('\n');
-
+  const currentTracks = freshTracks.map(t => `${syntax.esc(t.name)} (${t.type})`).join(', ');
   const creationsNote = plannedCreations.size
-    ? `\nTracks that the plan will CREATE (do not flag these as missing): ${[...plannedCreations].join(', ')}`
-    : '';
+    ? `\nTracks that the plan will CREATE (do not flag these as missing): ${[...plannedCreations].join(', ')}` : '';
 
   const prompt = `A producer confirmed an action plan for Ableton Live. Before executing, check whether the current session state is compatible with the plan.
 
 User request: "${userMessage}"
 
 Actions to execute:
-${remainingBlocks}
+${syntax.extractBlocks(revisedReply).join('\n')}
 
 Current session tracks (freshly read from Live):
 ${currentTracks}${creationsNote}
 
-Check if any track names in the actions don't exist in the current session and cannot be inferred. Tracks listed under "will CREATE" are intentionally absent — the plan creates them. Only flag genuine ambiguities — not cosmetic name differences or cases where the intent is obvious.
+Check if any track names in the actions don't exist in the current session and cannot be inferred. Only flag genuine ambiguities.
 
 Reply with EXACTLY one of these JSON formats:
-- If all looks fine or you can silently fix it: {"status":"ok"}
-- If something truly cannot be resolved without user input: {"status":"needs_clarification","message":"<concise message explaining what's missing and what you need>"}
+- {"status":"ok"}
+- {"status":"needs_clarification","message":"<concise message, in the user's language, explaining what's missing>"}
 
 Return raw JSON only, no markdown.`;
 
   const result = await chat({
-    apiKey:   modelConfig.apiKey,
-    baseURL:  modelConfig.endpoint,
-    modelId:  modelConfig.modelId,
+    apiKey: modelConfig.apiKey, baseURL: modelConfig.endpoint, modelId: modelConfig.modelId,
     messages: [{ role: 'user', content: prompt }],
-    systemPrompt: 'You are a precise JSON-only responder. Check Ableton Live action plans against current session state. Be conservative — only flag real blockers. Return only valid JSON.',
+    systemPrompt: 'You are a precise JSON-only responder. Be conservative — only flag real blockers.',
     maxTokens: 300,
   });
-
-  if (result.error || !result.text) return remaps.length ? { status: 'adjusted', revisedReply } : { status: 'ok' };
-
+  if (result.error || !result.text) return settled;
   try {
-    const clean  = result.text.trim().replace(/^```json?\n?/, '').replace(/\n?```$/, '').trim();
-    const parsed = JSON.parse(clean);
-    if (!['ok', 'needs_clarification'].includes(parsed.status)) return { status: 'ok' };
-    if (parsed.status === 'needs_clarification') {
-      console.log(`[chat] Plan review — needs clarification: ${parsed.message}`);
-    }
-    // If LLM says ok but we had remaps, still return the adjusted reply
-    if (parsed.status === 'ok' && remaps.length) return { status: 'adjusted', revisedReply };
-    return parsed;
-  } catch {
-    return remaps.length ? { status: 'adjusted', revisedReply } : { status: 'ok' };
-  }
+    const parsed = JSON.parse(result.text.trim().replace(/^```json?\n?/, '').replace(/\n?```$/, '').trim());
+    if (parsed.status === 'needs_clarification' && parsed.message) return parsed;
+  } catch { /* fall through */ }
+  return settled;
 }
 
 async function _executeConfirmedActions({ llmReply, planText, ws, config, sendToBridge, send, userMessage, project, convId, proposedAt }) {
-  // ── Pre-execution review ───────────────────────────────────────────────────
-  // Re-fetch Tier 1 only if enough time has passed since the plan was proposed.
-  // If the user confirmed immediately (same turn), the session hasn't changed —
-  // skip the re-read and review entirely to avoid redundant LLM calls.
-  const REVIEW_STALENESS_MS = 30_000; // 30 seconds
+  const REVIEW_STALENESS_MS = 30_000;
   const age = proposedAt ? (Date.now() - proposedAt) : Infinity;
-  const needsReview = isDetected() && age > REVIEW_STALENESS_MS;
 
   let activeReply = llmReply;
-  if (needsReview) {
+  if (isDetected() && age > REVIEW_STALENESS_MS) {
     send(ws, { type: 'status', text: 'Checking session before executing...' });
     try {
       const freshTier1 = await fetchSession();
-      const review = await _reviewPlanBeforeExecution({
-        llmReply, planText, userMessage, freshTier1, modelConfig: config.model,
-      });
+      const review = await _reviewPlanBeforeExecution({ llmReply, userMessage, freshTier1, modelConfig: config.model });
       if (review.status === 'needs_clarification') {
-        // Can't proceed — tell the user what's blocking
-        const msg = review.message;
-        appendChat(project, convId, 'assistant', msg);
+        appendChat(project, convId, 'assistant', review.message);
         flushChat(project, convId);
-        send(ws, { type: 'chat', role: 'assistant', text: msg });
+        send(ws, { type: 'chat', role: 'assistant', text: review.message });
         return;
       }
-      if (review.status === 'adjusted') {
-        console.log('[chat] Plan adjusted by pre-execution review.');
-        activeReply = review.revisedReply;
-      }
-      // status === 'ok': proceed with original plan
+      if (review.status === 'adjusted') activeReply = review.revisedReply;
     } catch (e) {
       console.warn('[chat] Pre-execution review failed (non-fatal), proceeding:', e.message);
     }
   }
 
-  const actionBlockMatches = [...activeReply.matchAll(/```action\n([\s\S]+?)\n```/g)];
-  let actions = actionBlockMatches.map(m => {
-    const body  = m[1].trim();
-    const parts = body.includes('|') ? body.split('|').map(s => s.trim()) : body.split(/\s+/);
+  let actions = syntax.extractBlocks(activeReply).map(body => {
+    const parts = syntax.splitRaw(body);
     return { command: parts[0], args: parts.slice(1).join(' | '), raw: body };
   });
 
   send(ws, { type: 'action_started', actions: actions.map(a => ({ command: a.command, args: a.args, success: null })) });
 
   const sendStatus    = (text) => send(ws, { type: 'status', text });
-  const actionResults = await executeActions(activeReply, sendToBridge, sendStatus, config.model);
+  const actionResults = await executeActions(activeReply, sendToBridge, sendStatus, config.model, { project });
 
   if (actionResults?.length) {
     actions = actionResults.map((r, i) => ({
@@ -492,19 +462,19 @@ async function _executeConfirmedActions({ llmReply, planText, ws, config, sendTo
     verification: {
       actions: actions.map(a => ({
         command: a.command, args: a.args,
-        success: a.success ?? null, error: a.error || null,
-        skipped: !!a.skipped,
+        success: a.success ?? null, error: a.error || null, skipped: !!a.skipped,
         verified: a.verified ?? null, verifiedDisplay: a.verifiedDisplay || null,
-        warning: a.warning || null, mismatch: !!a.mismatch,
-        note: a.note || null, retried: !!a.retried,
-        firstError: a.firstError || null, correctedAction: a.correctedAction || null,
-        retryAction: a.retryAction || null, retryError: a.retryError || null,
-        retrySkipped: !!a.retrySkipped,
+        warning: a.warning || null, mismatch: !!a.mismatch, note: a.note || null,
+        retried: !!a.retried, firstError: a.firstError || null, correctedAction: a.correctedAction || null,
+        retryAction: a.retryAction || null, retryError: a.retryError || null, retrySkipped: !!a.retrySkipped,
       })),
     },
   });
 
   const resultLines = _formatResultLines(actions);
+  const readBlock   = _formatReadBlock(actions);
+  if (readBlock) _lastReads.set(convId, readBlock);
+
   const anyFailed   = actions.some(a => a.success === false && !a.skipped);
   const anySkipped  = actions.some(a => a.skipped);
   const anyRetried  = actions.some(a => a.retried);
@@ -512,80 +482,66 @@ async function _executeConfirmedActions({ llmReply, planText, ws, config, sendTo
 
   send(ws, { type: 'status', text: 'Wrapping up...' });
 
+  // Fresh overview so the wrap-up reasons about the real session, not guesses.
+  let overview;
+  try { overview = formatSessionForPrompt(isDetected() ? await fetchSession() : getSession()); }
+  catch { overview = formatSessionForPrompt(getSession()); }
+
+  const readNote = readBlock
+    ? `\n\nDATA RETURNED BY READ ACTIONS (you will also have this next turn):\n${readBlock}` : '';
+
   const wrapUpPrompt = (anyFailed || anySkipped || anyMismatch)
-    ? `Actions executed in order:\n${resultLines.join('\n')}\n\n⊘ means the action was skipped because a prior structural failure made it unsafe to continue. ✗ means the action was attempted and failed. Reason causally across the numbered sequence — explain the root failure and what it caused to cascade. Wrap up for the producer: what succeeded, what failed and why, what was skipped as a result, and one concrete next step. Be direct, 3-5 sentences.`
-    : `Actions executed in order:\n${resultLines.join('\n')}\n\nBriefly wrap up for the producer — what succeeded${anyRetried ? ' (mention any self-corrections)' : ''} and what to do next. 2-3 sentences, no fluff.`;
+    ? `Actions executed in order:\n${resultLines.join('\n')}${readNote}\n\n⊘ = skipped because a prior structural failure made it unsafe to continue. ✗ = attempted and failed. Reason causally across the numbered sequence using the SESSION OVERVIEW — explain the root failure and what it caused to cascade. Do not state facts that are not in the results or the overview. Wrap up for the producer: what succeeded, what failed and why, what was skipped, and one concrete next step. 3-6 sentences.`
+    : `Actions executed in order:\n${resultLines.join('\n')}${readNote}\n\nBriefly wrap up for the producer — what succeeded${anyRetried ? ' (mention any self-corrections)' : ''}${readBlock ? ', and the key facts from the data that was read' : ''}, and what to do next. 2-4 sentences, no fluff.`;
 
   const followUp = await chat({
-    apiKey:      config.model.apiKey,
-    baseURL:     config.model.endpoint,
-    modelId:     config.model.modelId,
-    messages:    [
+    apiKey: config.model.apiKey, baseURL: config.model.endpoint, modelId: config.model.modelId,
+    messages: [
       { role: 'user',      content: userMessage },
-      { role: 'assistant', content: planText },
+      { role: 'assistant', content: planText || '(executing the requested actions)' },
       { role: 'user',      content: wrapUpPrompt },
     ],
-    systemPrompt: 'You are Addie, an AI assistant for Ableton Live. Be direct and honest. When actions failed, reflect on what went wrong and offer practical alternatives.',
-    maxTokens:    400,
+    systemPrompt: `You are Addie, an AI assistant for Ableton Live. Be direct and honest. Reply in the same language the producer used in their request. Never write action blocks here. When actions failed, reflect on what went wrong and offer practical alternatives.\n\n--- SESSION OVERVIEW (read from Live after execution) ---\n${overview}`,
+    maxTokens: WRAPUP_MAX_TOKENS,
   });
 
-  const wrapUp = followUp.error ? null : followUp.text.trim();
-  if (wrapUp) {
-    appendChat(project, convId, 'assistant', wrapUp);
-    flushChat(project, convId);
-    send(ws, { type: 'chat', role: 'assistant', text: wrapUp });
-  } else {
-    flushChat(project, convId);
-  }
-  
+  const wrapUp = followUp.error ? null : syntax.planTextOf(syntax.stripIncompleteBlock(followUp.text).text);
 
-  // Async preference extraction — fire and forget, never blocks the wrap-up
-  const replyForPrefExtraction = wrapUp || planText;
-  extractPreferences(userMessage, replyForPrefExtraction, config.model).catch(() => {});
+  // Persist the outcome: the visible wrap-up plus a machine-readable results
+  // block (hidden by the UI) so later turns know exactly what was executed.
+  let resultsBlock = resultLines.join('\n') + (readBlock ? `\n\nREAD DATA:\n${readBlock}` : '');
+  if (resultsBlock.length > LOG_RESULTS_MAX) resultsBlock = resultsBlock.slice(0, LOG_RESULTS_MAX) + '\n… [truncated]';
+  appendChat(project, convId, 'assistant', `${wrapUp || 'Actions executed.'}\n\n\`\`\`results\n${resultsBlock}\n\`\`\``);
+  flushChat(project, convId);
+  send(ws, { type: 'chat', role: 'assistant', text: wrapUp || 'Actions executed.' });
+
+  extractPreferences(userMessage, wrapUp || planText, config.model).catch(() => {});
 }
 
-// ── Sync helpers — called by server.js on conversation/project switches ───────
+// ── Sync helpers ──────────────────────────────────────────────────────────────
 
-/**
- * Run a full session sync: Tier 1 + browser + full snapshot.
- * Updates session.md with the fresh structural data.
- * Idempotent — safe to call even if already synced.
- */
 async function _doSync(project) {
   const tier1    = await fetchSession();
   await fetchBrowser();
   const snapshot = await _snapshot();
-  _conversationReady = true;
-  console.log('[chat] Conversation sync complete.');
-
-  // Update session.md with fresh structural data (no LLM needed)
+  console.log('[chat] Project sync complete.');
   try {
-    const updated = updateSessionFromSync(project, tier1, snapshot);
-    if (updated) console.log('[chat] session.md updated from sync.');
+    if (updateSessionFromSync(project, tier1, snapshot)) console.log('[chat] session.md updated from sync.');
   } catch (e) {
     console.warn('[chat] session.md update failed (non-fatal):', e.message);
   }
 }
 
-/**
- * Called by server.js when the active project changes.
- * Clears all caches so the next handleChat() triggers a fresh sync.
- * Does NOT do any eager sync — sync is always lazy on first message.
- *
- * @param {string} project
- */
+/** Called by server.js when the active project changes. Sync stays lazy. */
 async function initConversation(project) {
   resetAll();
   _syncedProject = null;
   console.log('[chat] Project changed — caches cleared, sync deferred to first message.');
 }
 
-/**
- * Reset sync state when the bridge goes down.
- * Next message will re-sync once the bridge reconnects.
- */
+/** Called when the bridge goes down — next message re-syncs. */
 function resetConversation() {
   _syncedProject = null;
 }
 
-module.exports = { handleChat, confirmActions, cancelActions, initConversation, resetConversation };
+module.exports = { handleChat, confirmActions, cancelActions, hasPendingActions, initConversation, resetConversation, _selectHistory };

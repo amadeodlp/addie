@@ -326,7 +326,22 @@ function readProducerMemory() {
 
 function appendProducerMemory(content) {
   const existing = readProducerMemory();
-  fs.writeFileSync(PRODUCER_FILE, existing + '\n' + content);
+  fs.writeFileSync(PRODUCER_FILE, existing.trimEnd() + '\n\n' + String(content).trim() + '\n');
+}
+
+/**
+ * Append a note to the project's addie-notes.md (project knowledge, loaded
+ * into every prompt for this project). Used by the save_note action.
+ */
+function appendNote(project, content) {
+  ensureProject(project);
+  const dir = knowledgeDir(project);
+  if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+  const p = path.join(dir, 'addie-notes.md');
+  const existing = fs.existsSync(p) ? fs.readFileSync(p, 'utf8') : '# Notas de Addie\n';
+  const stamp = new Date().toISOString().slice(0, 10);
+  fs.writeFileSync(p, `${existing.trimEnd()}\n\n<!-- ${stamp} -->\n${String(content).trim()}\n`, 'utf8');
+  touchProject(project);
 }
 
 // ─── SESSION / TEMPLATES ─────────────────────────────────────────────────────
@@ -615,7 +630,7 @@ module.exports = {
   // Session / templates
   readSessionState, writeSessionState, readTemplates, appendTemplate,
   // Producer memory
-  readProducerMemory, appendProducerMemory,
+  readProducerMemory, appendProducerMemory, appendNote,
   // Context assembly
   assembleContext,
   updateSessionFromSync,

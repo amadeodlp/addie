@@ -39,10 +39,13 @@
 const GLOBAL = [
 
   {
-    id: 'session-view-only-scope',
-    summary: 'Addie operates exclusively in Session View. All clips, slots, and automation live in Session View clip slots.',
+    id: 'session-first-arrangement-by-placement',
+    summary: 'Addie composes and automates in Session View clips, and builds the Arrangement by placing those clips (with their envelopes) at bar positions.',
     runtimeKey: null,
-    promptText: `OPERATING SCOPE: Addie works exclusively in Ableton's Session View. Every clip, clip slot, automation envelope, and MIDI operation refers to Session View. The Arrangement View does not exist for Addie — never reference it, never suggest the user switch to it, never explain a failure as "you're in Arrangement View". If a user asks for something that only makes sense in Arrangement View (e.g. "add a marker at bar 32"), explain that Addie works in Session View and offer the Session View equivalent if one exists.`,
+    promptText: `OPERATING SCOPE — SESSION FIRST, ARRANGEMENT BY PLACEMENT:
+- Clips, notes and automation envelopes are created in Session View clip slots (CLIP LAYOUT).
+- The Arrangement is built from them: arrangement_place_clip copies a Session clip — notes AND clip envelopes — to a beat position; arrangement_create_midi_clip writes a MIDI clip directly into the Arrangement; set_locator marks sections. The current Arrangement is listed under ARRANGEMENT.
+- To shape dynamics across a song (builds, breakdowns, fades, filter sweeps, send throws), make one Session clip per section variant with the envelope written into it, then place each variant at its section.`,
   },
 
 ];
@@ -179,9 +182,28 @@ const API_LIMITS = [
 
   {
     id: 'automation-clip-envelopes-only',
-    summary: 'Addie writes automation as clip envelopes inside Session View clip slots. This is per-clip automation, not Arrangement-wide automation lanes.',
+    summary: 'Automation is written as clip envelopes on Session clips. Live\'s API cannot write Arrangement track-automation lanes, envelopes on Arrangement clips, or audio clip fades.',
     runtimeKey: null,
-    promptText: `AUTOMATION IS CLIP-LOCAL: Automation in Addie is written as envelopes inside individual Session View clips (clip envelopes). It is not Arrangement-wide automation. Each clip carries its own automation independently — the same parameter can have different automation in different clips on the same track. The clip must already exist (create_clip first) before writing automation to it.`,
+    promptText: `AUTOMATION IS CLIP-LOCAL: Automation is written as envelopes inside Session View clips (create_automation). Each clip carries its own automation; placing the clip in the Arrangement carries the envelope with it.
+Live's API CANNOT: write track automation lanes in the Arrangement, write envelopes onto clips that are already in the Arrangement, or set audio clip fades. Consequences:
+- Return tracks and the master have no clips, so they cannot be automated by Addie — automate the SENDS on the source clips instead (mixer send_A, send_B…), or the source track's volume.
+- A "fade" is a mixer volume envelope on the clip (e.g. points: 0:-40, 32:-6), not a clip fade.
+- To change an Arrangement section's automation, rewrite the envelope on the Session clip and place it again (arrangement_delete_clip + arrangement_place_clip).
+The clip must already exist (create_clip first) before writing automation to it.`,
+  },
+
+  {
+    id: 'arrangement-positions-in-beats',
+    summary: 'All Arrangement positions are absolute beats; bar N (4/4) starts at (N-1)*4.',
+    runtimeKey: null,
+    promptText: `ARRANGEMENT POSITIONS: Every Arrangement position (arrangement_place_clip beat, arrangement_create_midi_clip start, arrangement_delete_clip start, set_locator beat) is an absolute position in beats from the song start. In 4/4, bar N starts at beat (N-1)*4. A placed clip occupies [beat, beat + clip length). Before placing, check ARRANGEMENT so clips on the same track do not overlap unless the producer asked to replace something. arrangement_create_midi_clip needs Live 12.1.10+; on older versions create the clip in a Session slot and place it.`,
+  },
+
+  {
+    id: 'return-name-no-letter-prefix',
+    summary: 'Return tracks get their send letter from their position; never include "A-", "B-"… in a name passed to create_return or rename_track.',
+    runtimeKey: null,
+    promptText: `RETURN NAMES: Live shows return tracks with their send letter automatically. Never put a letter prefix in a name you create or rename ("create_return | Room", not "create_return | C-Room") — it ends up doubled ("C-C-Room"). When addressing a return, either form works.`,
   },
 
   {

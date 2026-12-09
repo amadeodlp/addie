@@ -21,14 +21,28 @@ const sync    = require('./sync');
 const bridge  = require('../services/bridge');
 const presets = require('../plugins/presets');
 const llm     = require('../services/llm');
+const context = require('../state/context');
+const syntax  = require('./actionSyntax');
 
-async function executeActions(llmReply, sendToBridge, sendStatus, modelConfig) {
-  const matches = [...llmReply.matchAll(/```action\n([\s\S]+?)\n```/g)];
-  if (!matches.length) return null;
+// Commands whose value is the data they return. Their results are formatted
+// into the wrap-up AND carried into the next turn's prompt (READ RESULTS).
+const READ_COMMANDS = new Set(['get_clip_notes', 'read_automation', 'get_routing_options', 'get_arrangement']);
 
-  const parsed = matches.map(m => {
-    const body  = m[1].trim();
-    const parts = body.includes('|') ? body.split('|').map(s => s.trim()) : body.split(/\s+/);
+// Minimum field count (command included) per command — used to reject
+// malformed LLM retry corrections like "param_set |".
+const MIN_FIELDS = {
+  param_set: 5, param_set_inner: 5, browser_insert: 3, delete_device: 3, move_device: 4,
+  enable_device: 4, set_mixer: 3, set_clip_notes: 4, create_clip: 4, set_clip_name: 4,
+  create_automation: 5, rename_track: 3, set_routing: 3, arrangement_place_clip: 4,
+  arrangement_create_midi_clip: 4, arrangement_delete_clip: 3,
+};
+
+async function executeActions(llmReply, sendToBridge, sendStatus, modelConfig, ctx = {}) {
+  const blocks = syntax.extractBlocks(llmReply);
+  if (!blocks.length) return null;
+
+  const parsed = blocks.map(body => {
+    const parts = syntax.split(body);
     return { body, command: parts[0], trackName: _extractTrackName(parts) };
   });
 
@@ -64,7 +78,7 @@ async function executeActions(llmReply, sendToBridge, sendStatus, modelConfig) {
     );
     if (!alreadyCreating) {
       console.log(`[action] Auto-prepending create_track for missing track: "${p.trackName}"`);
-      parsed.splice(i, 0, { body: `create_track | audio | ${p.trackName}`, command: 'create_track', trackName: null });
+      parsed.splice(i, 0, { body: `create_track | audio | ${syntax.esc(p.trackName)}`, command: 'create_track', trackName: null });
       tier1TrackNames.add(tn);
     }
   }
@@ -142,7 +156,18 @@ async function executeActions(llmReply, sendToBridge, sendStatus, modelConfig) {
         preActionTrackNames = pre?.tracks?.map(t => t.name) ?? null;
       }
 
+      // save_note is handled locally — it writes project/global notes, not Live.
+      if (command === 'save_note') {
+        results.push(_saveNote(actionBody, ctx));
+        continue;
+      }
+
       const result = await executeSingleAction(actionBody, sendToBridge, sendStatus);
+
+      if (result.success && READ_COMMANDS.has(command)) {
+        result.readData = _formatReadData(command, result.result);
+        result.note     = `read OK (${result.readData.split('\n').length} lines of data below)`;
+      }
 
       // After a successful browser_insert: wait for Live to register the device,
       // re-fetch device details, then re-fetch Tier 1 to catch any track rename
@@ -197,7 +222,7 @@ async function executeActions(llmReply, sendToBridge, sendStatus, modelConfig) {
             if (parsed[j].trackName?.toLowerCase() === intendedName.toLowerCase()) {
               const parts = parsed[j].body.split('|').map(s => s.trim());
               if (parts[1]?.toLowerCase() === intendedName.toLowerCase()) {
-                parts[1] = actualName;
+                parts[1] = syntax.esc(actualName);
                 parsed[j].body      = parts.join(' | ');
                 parsed[j].trackName = actualName;
                 console.log(`[action] Patched action [${j+1}]: trackName "${intendedName}" → "${actualName}"`);
@@ -306,8 +331,8 @@ async function _syncTier1AndPatchBatch(trackName, parsed, currentIndex, result, 
       if (parsed[j].trackName?.toLowerCase() !== oldNameLower) continue;
       const oldBody = parsed[j].body;
       const parts = oldBody.split('|').map(s => s.trim());
-      if (parts[1]?.toLowerCase() === oldNameLower) {
-        parts[1] = newName;
+      if (syntax.unesc(parts[1] || '').toLowerCase() === oldNameLower) {
+        parts[1] = syntax.esc(newName);
         parsed[j].body = parts.join(' | ');
         parsed[j].trackName = newName;
         console.log(`[action] Patched action [${j+1}]: "${oldBody}" → "${parsed[j].body}"`);
@@ -348,7 +373,7 @@ async function _resyncTrack(trackName) {
  */
 async function _redirectClipToFreeSlot(parsed, currentIndex, sendToBridge, sendStatus) {
   const action    = parsed[currentIndex];
-  const parts     = action.body.split('|').map(s => s.trim());
+  const parts     = syntax.split(action.body);
   const trackName = parts[1];
   const origSlot  = parseInt(parts[2], 10);
   const length    = parts[3];
@@ -378,7 +403,7 @@ async function _redirectClipToFreeSlot(parsed, currentIndex, sendToBridge, sendS
   console.log(`[action] Slot ${origSlot} occupied on "${trackName}" — redirecting to slot ${freeSlot}`);
 
   // Retry create_clip on the free slot
-  const newBody   = `create_clip | ${trackName} | ${freeSlot} | ${length}`;
+  const newBody   = `create_clip | ${syntax.esc(trackName)} | ${freeSlot} | ${length}`;
   sendStatus(`Redirecting clip to slot ${freeSlot}...`);
   const retryResult = await executeSingleAction(newBody, sendToBridge, sendStatus);
   if (!retryResult.success) {
@@ -390,13 +415,14 @@ async function _redirectClipToFreeSlot(parsed, currentIndex, sendToBridge, sendS
   const SLOT_COMMANDS = new Set([
     'set_clip_notes', 'get_clip_notes', 'set_clip_name',
     'delete_clip', 'create_automation', 'read_automation', 'clear_automation',
+    'arrangement_place_clip',
   ]);
   const trackLower = trackName.toLowerCase();
   for (let j = currentIndex + 1; j < parsed.length; j++) {
     const p = parsed[j];
     if (!SLOT_COMMANDS.has(p.command)) continue;
     const pparts = p.body.split('|').map(s => s.trim());
-    if (pparts[1]?.toLowerCase() !== trackLower) continue;
+    if (syntax.unesc(pparts[1] || '').toLowerCase() !== trackLower) continue;
     if (parseInt(pparts[2], 10) !== origSlot) continue;
     pparts[2] = String(freeSlot);
     parsed[j].body = pparts.join(' | ');
@@ -412,13 +438,16 @@ async function _redirectClipToFreeSlot(parsed, currentIndex, sendToBridge, sendS
 
 // --- SINGLE ACTION EXECUTOR --------------------------------------------------
 
+function _parseNotes(str) {
+  return String(str || '').split(',').map(s => s.trim()).filter(Boolean).map(n => {
+    const p = n.split(':').map(Number);
+    return { pitch: isFinite(p[0]) ? p[0] : 60, start: isFinite(p[1]) ? p[1] : 0,
+             duration: isFinite(p[2]) ? p[2] : 0.25, velocity: isFinite(p[3]) ? p[3] : 100 };
+  });
+}
+
 async function executeSingleAction(actionBody, sendToBridge, sendStatus) {
-  let parts;
-  if (actionBody.includes('|')) {
-    parts = actionBody.split('|').map(s => s.trim());
-  } else {
-    parts = actionBody.split(/\s+/);
-  }
+  const parts = syntax.split(actionBody);   // unescaped fields
   let command = parts[0];
   const args  = parts.slice(1);
 
@@ -571,11 +600,30 @@ async function executeSingleAction(actionBody, sendToBridge, sendStatus) {
     params = { index: args.length >= 1 ? parseInt(args[0], 10) : -1 };
   } else if (command === 'set_clip_notes' && args.length >= 3) {
     trackName = args[0];
-    const notes = args.slice(2).join(' ').split(',').map(s => s.trim()).filter(Boolean).map(n => {
-      const p = n.split(':').map(Number);
-      return { pitch: isFinite(p[0]) ? p[0] : 60, start: isFinite(p[1]) ? p[1] : 0, duration: isFinite(p[2]) ? p[2] : 0.25, velocity: isFinite(p[3]) ? p[3] : 100 };
-    });
+    const notes = _parseNotes(args.slice(2).join(' '));
     params = { trackName, slotIndex: parseInt(args[1], 10), notes, clearExisting: true };
+  } else if (command === 'get_arrangement') {
+    // get_arrangement            → all tracks
+    // get_arrangement | Track    → one track
+    params = args[0] ? { trackNames: [args[0]] } : {};
+  } else if (command === 'arrangement_place_clip' && args.length >= 3) {
+    // arrangement_place_clip | TrackName | slotIndex | beat
+    trackName = args[0];
+    params = { trackName, slotIndex: parseInt(args[1], 10), beat: parseFloat(args[2]) };
+  } else if (command === 'arrangement_create_midi_clip' && args.length >= 3) {
+    // arrangement_create_midi_clip | TrackName | startBeat | lengthBeats | ClipName | notes...
+    trackName = args[0];
+    params = { trackName, start: parseFloat(args[1]), length: parseFloat(args[2]) };
+    if (args[3]) params.name = args[3];
+    if (args.length >= 5) params.notes = _parseNotes(args.slice(4).join(' '));
+  } else if (command === 'arrangement_delete_clip' && args.length >= 2) {
+    // arrangement_delete_clip | TrackName | startBeat
+    trackName = args[0];
+    params = { trackName, start: parseFloat(args[1]) };
+  } else if (command === 'set_locator' && args.length >= 1) {
+    // set_locator | beat | Name
+    params = { beat: parseFloat(args[0]) };
+    if (args[1]) params.name = args.slice(1).join(' ');
   } else if (command === 'create_automation' && args.length >= 4) {
     // create_automation | TrackName | slotIndex | DeviceName | paramName | points: beat:value, ...
     // Also supports mixerParam variant: create_automation | TrackName | slotIndex | mixer | volume | points: ...
@@ -584,16 +632,15 @@ async function executeSingleAction(actionBody, sendToBridge, sendStatus) {
     const deviceArg = args[2];
     const paramName = args[3];
     const pointsStr = args.slice(4).join(' ');
-    const rawPoints = [];
-    const pointMatches = pointsStr.matchAll(/([\d.]+)\s*:\s*(-?[\d.]+)/g);
-    for (const m of pointMatches) rawPoints.push([parseFloat(m[1]), parseFloat(m[2])]);
-    // Convert [beat, value] pairs → [time, value, duration] breakpoints.
-    // Duration of each step = gap to next point (last step gets duration 0).
-    const breakpoints = rawPoints.map(([beat, value], i) => {
-      const nextBeat = i < rawPoints.length - 1 ? rawPoints[i + 1][0] : beat;
-      const duration = i < rawPoints.length - 1 ? nextBeat - beat : 0;
-      return [beat, value, duration];
-    });
+    // points: beat:value pairs. Values are display units and may carry a unit
+    // ("0:-40", "16:2.5 kHz", "8:400 ms", "4:-inf") — kept as strings so the
+    // bridge converts them through the parameter's own display scale and
+    // interpolates between them.
+    const breakpoints = [];
+    const pointRe = /([\d.]+)\s*:\s*(-?inf|-?[\d.]+\s*(?:khz|hz|ms|s|db|%)?)/gi;
+    for (const m of pointsStr.replace(/^points:\s*/i, '').matchAll(pointRe)) {
+      breakpoints.push([parseFloat(m[1]), m[2].trim()]);
+    }
     if (deviceArg.toLowerCase() === 'mixer') {
       params = { trackName, slotIndex, mixerParam: paramName, breakpoints };
     } else {
@@ -636,7 +683,7 @@ async function executeSingleAction(actionBody, sendToBridge, sendStatus) {
 
   try {
     const timeout = (command === 'browser_insert' || command === 'create_track') ? 15000
-      : command === 'set_clip_notes' ? 12000 : 8000;
+      : (command === 'set_clip_notes' || command === 'arrangement_create_midi_clip') ? 12000 : 8000;
     const result = await sendToBridge(command, params, timeout);
 
     // Read-back verification for set_clip_notes
@@ -702,7 +749,7 @@ async function analyzeAndCorrectAction(actionBody, errorMsg, sendToBridge, model
   try {
     let paramHint = '';
     if (/parameter not found/i.test(errorMsg)) {
-      const parts   = actionBody.includes('|') ? actionBody.split('|').map(s => s.trim()) : actionBody.split(/\s+/);
+      const parts   = syntax.split(actionBody);
       const command = parts[0];
       if ((command === 'param_set' || command === 'param_set_inner') && parts.length >= 4) {
         const trackName    = parts[1];
@@ -760,6 +807,14 @@ async function analyzeAndCorrectAction(actionBody, errorMsg, sendToBridge, model
       return null;
     }
 
+    // Shape gate: reject corrections that dropped fields (e.g. "param_set |").
+    const fieldCount = corrected.split('|').map(s => s.trim()).filter(Boolean).length;
+    const minFields  = MIN_FIELDS[originalCommand] || 2;
+    if (fieldCount < minFields) {
+      console.warn(`[action-retry] Rejected malformed correction "${corrected}" (${fieldCount} fields, need ${minFields}).`);
+      return null;
+    }
+
     return corrected;
   } catch (e) {
     console.error('[action-retry] LLM call failed:', e.message);
@@ -769,10 +824,65 @@ async function analyzeAndCorrectAction(actionBody, errorMsg, sendToBridge, model
 
 // --- HELPERS -----------------------------------------------------------------
 
+// Commands whose first argument is NOT a track name.
+const NO_TRACK_COMMANDS = ['create_scene', 'set_tempo', 'set_loop', 'set_time_signature',
+  'create_return', 'set_locator', 'get_arrangement', 'save_note'];
+
 function _extractTrackName(parts) {
   const command = parts[0];
-  if (['create_scene', 'set_tempo', 'set_loop', 'set_time_signature'].includes(command)) return null;
+  if (NO_TRACK_COMMANDS.includes(command)) return null;
   return parts[1] || null;
 }
 
-module.exports = { executeActions };
+/**
+ * save_note | project | text   → appended to the project's addie-notes.md
+ * save_note | global  | text   → appended to producer.md (all projects)
+ * The text is everything after the second pipe, kept verbatim (it may
+ * contain pipes, e.g. markdown tables).
+ */
+function _saveNote(actionBody, ctx) {
+  const body   = String(actionBody).trim();
+  const first  = body.indexOf('|');
+  const second = first === -1 ? -1 : body.indexOf('|', first + 1);
+  if (second === -1) {
+    return { success: false, command: 'save_note', error: 'save_note needs: save_note | project/global | text' };
+  }
+  const scope = body.slice(first + 1, second).trim().toLowerCase();
+  const text  = syntax.unesc(body.slice(second + 1).trim());
+  if (!text) return { success: false, command: 'save_note', error: 'save_note: empty text' };
+  try {
+    if (scope === 'global') {
+      context.appendProducerMemory(text);
+      return { success: true, command: 'save_note', note: `saved to producer.md (global, ${text.length} chars)` };
+    }
+    if (!ctx.project) return { success: false, command: 'save_note', error: 'no active project' };
+    context.appendNote(ctx.project, text);
+    return { success: true, command: 'save_note', note: `saved to addie-notes.md in project "${ctx.project}" (${text.length} chars)` };
+  } catch (e) {
+    return { success: false, command: 'save_note', error: e.message };
+  }
+}
+
+/** Compact text form of a read command's payload, for the LLM. */
+function _formatReadData(command, r) {
+  const MAX = 6000;
+  let out;
+  try {
+    if (command === 'get_clip_notes' && Array.isArray(r?.notes)) {
+      const notes = [...r.notes].sort((a, b) => a.start - b.start || a.pitch - b.pitch);
+      const fmt = (n) => `${n.pitch}:${+(+n.start).toFixed(3)}:${+(+n.duration).toFixed(3)}:${Math.round(n.velocity)}${n.mute ? ':m' : ''}`;
+      out = `${r.track} — clip length ${r.clipLength} beats, ${r.noteCount} notes (pitch:start:dur:vel):\n${notes.map(fmt).join(', ')}`;
+    } else if (command === 'get_arrangement') {
+      out = sync.formatArrangement(r) || 'Arrangement is empty (no clips, no locators).';
+    } else {
+      const copy = { ...(r || {}) };
+      delete copy.ok;
+      out = JSON.stringify(copy);
+    }
+  } catch {
+    out = JSON.stringify(r);
+  }
+  return out.length > MAX ? out.slice(0, MAX) + ` … [truncated, ${out.length} chars total]` : out;
+}
+
+module.exports = { executeActions, READ_COMMANDS };

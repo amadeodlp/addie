@@ -26,7 +26,17 @@ const llm       = require('./services/llm');
 const bridge    = require('./services/bridge');
 const rag       = require('./services/rag');
 const presets   = require('./plugins/presets');
+const abletonOptions = require('./plugins/abletonOptions');
 const { handleChat, confirmActions, cancelActions, initConversation, resetConversation } = require('./core/chat');
+
+// All chat-pipeline work (messages, confirmations, cancellations) runs through
+// one serial queue: a message sent while a batch is executing waits for it to
+// finish instead of interleaving replies and racing on session state.
+let _pipeline = Promise.resolve();
+function enqueue(task) {
+  _pipeline = _pipeline.then(task).catch(e => console.error('[pipeline] Task failed:', e));
+  return _pipeline;
+}
 const { extractConversationNotes } = require('./intelligence/notes');
 
 // Bundled app assets (ui, presets, control_surface, knowledge index) live under asar — read-only.
@@ -250,7 +260,12 @@ app.delete('/api/projects/:project/knowledge/:filename', (req, res) => {
 app.post('/api/install-control-surface', (req, res) => {
   const fs   = require('fs');
   const dest = path.join(req.body.scriptsPath, 'Addie');
-  const src  = path.join(INSTALL_ROOT, 'control_surface');
+  // Packaged builds ship the bridge as an unpacked extra resource (it must be
+  // copied as plain files into Ableton); dev runs use the repo folder.
+  const src  = [
+    process.env.ADDIE_RESOURCES && path.join(process.env.ADDIE_RESOURCES, 'control_surface'),
+    path.join(INSTALL_ROOT, 'control_surface'),
+  ].find(p => p && fs.existsSync(p)) || path.join(INSTALL_ROOT, 'control_surface');
   if (!fs.existsSync(src))
     return res.json({ ok: false, error: 'control_surface folder not found in app directory.' });
   const alreadyInstalled = fs.existsSync(dest);
@@ -259,7 +274,11 @@ app.post('/api/install-control-surface', (req, res) => {
     let userLibPath = req.body.userLibraryPath || null;
     let presetsResult = null;
     if (userLibPath) presetsResult = presets.installPresets(userLibPath);
-    res.json({ ok: true, dest, alreadyInstalled, presets: presetsResult });
+    // Expose up to 128 parameters of every third-party plug-in automatically.
+    let optionsResult = null;
+    try { optionsResult = abletonOptions.ensurePluginAutoPopulate(); }
+    catch (e) { console.warn('[install] Options.txt update failed (non-fatal):', e.message); }
+    res.json({ ok: true, dest, alreadyInstalled, presets: presetsResult, abletonOptions: optionsResult });
   } catch (err) {
     res.json({ ok: false, error: err.message });
   }
@@ -435,18 +454,20 @@ wss.on('connection', ws => {
 
     switch (msg.type) {
       case 'chat':
-        await handleChat(msg.text, ws, {
-          config, saveConfig, sendToBridge, send,
-        });
+        enqueue(() => handleChat(msg.text, ws, { config, saveConfig, sendToBridge, send }));
         break;
 
-      case 'confirm_actions':
-        confirmActions(config.activeConversation);
+      case 'confirm_actions': {
+        const convId = config.activeConversation;
+        enqueue(() => confirmActions(convId));
         break;
+      }
 
-      case 'cancel_actions':
-        cancelActions(config.activeConversation);
+      case 'cancel_actions': {
+        const convId = config.activeConversation;
+        enqueue(() => cancelActions(convId));
         break;
+      }
 
       case 'force_sync':
         // No-op — sync happens automatically on first chat message.

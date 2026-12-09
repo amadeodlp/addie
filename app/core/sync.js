@@ -15,6 +15,8 @@
  *                         Called once at initial sync so the first message has everything.
  */
 
+const { esc } = require('./actionSyntax');
+
 let _sendToBridge = null;
 
 let _session      = null;
@@ -131,14 +133,15 @@ function formatSessionForPrompt(session) {
   if (!session?.tracks?.length) return 'No session data available.';
 
   const letters = 'ABCDEFGHIJKLMNOP';
-  const returnNames = session.return_names || [];
+  const returnNames = (session.return_names || []).map(esc);
   const sendMap = returnNames.length
-    ? returnNames.map((name, i) => `send_${letters[i]} → ${name}`).join(' | ')
+    ? returnNames.map((name, i) => `send_${letters[i]} → ${name}`).join(', ')
     : null;
 
   const lines = [
-    `Tempo: ${session.tempo ?? '?'} BPM | ${session.tracks.length} tracks | Returns: ${returnNames.join(', ') || 'none'}`,
+    `Tempo: ${session.tempo ?? '?'} BPM (live value — trust this over any tempo mentioned earlier in the conversation) | ${session.tracks.length} tracks | Returns: ${returnNames.join(', ') || 'none'}`,
     ...(sendMap ? [`Send slots: ${sendMap}`] : []),
+    `Names containing "|" are shown with "${'¦'}" — use them exactly as shown.`,
   ];
 
   const ms = session.mixerScale;
@@ -191,11 +194,20 @@ function formatSessionForPrompt(session) {
     // Skip if the only option is Master (nothing interesting to route to).
     let routingOpts = '';
     if (Array.isArray(t.outputRoutingTypes) && t.outputRoutingTypes.length > 1) {
-      routingOpts = ` [routing options: ${t.outputRoutingTypes.join(' | ')}]`;
+      routingOpts = ` [routing options: ${t.outputRoutingTypes.map(esc).join(', ')}]`;
     }
 
-    const meta = [vol, pan, ...sendParts, route, ...flags].filter(Boolean).join(' ');
-    return `  ${t.name}${meta ? '  [' + meta + ']' : ''}${routingOpts}`;
+    // Device chain — names only, always present for every track (even when the
+    // track's parameters were not fetched this turn).
+    let chain = '';
+    if (Array.isArray(t.devices)) {
+      chain = t.devices.length
+        ? `\n      chain: ${t.devices.map(d => esc(d.name) + (d.enabled === false ? ' (bypassed)' : '')).join(' → ')}`
+        : `\n      chain: (empty)`;
+    }
+
+    const meta = [vol, pan, ...sendParts, route ? esc(route) : '', ...flags].filter(Boolean).join(' ');
+    return `  ${esc(t.name)}${meta ? '  [' + meta + ']' : ''}${routingOpts}${chain}`;
   };
 
   if (groups.audio.length)  lines.push('AUDIO:',  ...groups.audio.map(fmt),  '');
@@ -228,10 +240,10 @@ function formatDevicesForPrompt(tracks) {
   if (!tracks?.length) return null;
 
   return tracks.map(t => {
-    const lines = [`${t.name}:`];
+    const lines = [`${esc(t.name)}:`];
 
     for (const d of (t.devices || [])) {
-      lines.push(`  ${d.name}${d.enabled === false ? ' (bypassed)' : ''}`);
+      lines.push(`  ${esc(d.name)}${d.enabled === false ? ' (bypassed)' : ''}`);
 
       // Drum Racks have both can_have_chains and can_have_drum_pads — drum pads
       // take precedence over the inner-device display since the pad map is what
@@ -257,8 +269,8 @@ function formatDevicesForPrompt(tracks) {
           const innerIsRack = inner.isRack && inner.innerDevices?.length;
           const automationHint = innerIsRack
             ? '[nested rack — automate via outer rack Macros only]'
-            : `[automation: "${d.name}::${inner.name}"]`;
-          lines.push(`    ┗ ${inner.name}${inner.enabled === false ? ' (bypassed)' : ''} [inner device: use param_set_inner with InnerDeviceName="${inner.name}"] ${automationHint}`);
+            : `[automation: "${esc(d.name)}::${esc(inner.name)}"]`;
+          lines.push(`    ┗ ${esc(inner.name)}${inner.enabled === false ? ' (bypassed)' : ''} [inner device: use param_set_inner with InnerDeviceName="${esc(inner.name)}"] ${automationHint}`);
           if (inner.parameters && Object.keys(inner.parameters).length) {
             lines.push(`      params: ${Object.entries(inner.parameters).map(([k, v]) => _fmtParam(k, v)).join(', ')}`);
           } else {
@@ -286,6 +298,60 @@ function formatDevicesForPrompt(tracks) {
 }
 
 /**
+ * Compact CLIP LAYOUT block from get_clips. One line per track:
+ *   Bass: 0 "Bass Offbeat Cm" 32b env | 1 "Bass Roll Cm" 16b | free: 2-7
+ */
+function formatClipLayout(clipData) {
+  if (!clipData?.tracks?.length) return null;
+  const lines = [`Scenes: ${clipData.sceneCount ?? '?'}  (slotIndex is 0-based; "free" lists empty slots)`];
+  for (const t of clipData.tracks) {
+    const used = [], free = [];
+    for (const s of (t.clipSlots || [])) {
+      if (s.hasClip) {
+        const flags = [s.isPlaying ? 'playing' : '', s.hasEnvelopes ? 'env' : ''].filter(Boolean).join(',');
+        used.push(`${s.slotIndex} "${esc(s.clipName || '')}" ${s.length ?? '?'}b${flags ? ' ' + flags : ''}`);
+      } else {
+        free.push(s.slotIndex);
+      }
+    }
+    const freeStr = free.length ? `free: ${_ranges(free)}` : 'free: none';
+    lines.push(`  ${esc(t.name)}: ${used.length ? used.join(' | ') + ' | ' : ''}${freeStr}`);
+  }
+  return lines.join('\n');
+}
+
+function _ranges(nums) {
+  const out = [];
+  let start = nums[0], prev = nums[0];
+  for (let i = 1; i <= nums.length; i++) {
+    const n = nums[i];
+    if (n === prev + 1) { prev = n; continue; }
+    out.push(start === prev ? `${start}` : `${start}-${prev}`);
+    start = prev = n;
+  }
+  return out.join(',');
+}
+
+/**
+ * Compact ARRANGEMENT block from get_arrangement. Omitted when the
+ * Arrangement is empty and has no locators.
+ */
+function formatArrangement(arr) {
+  if (!arr?.tracks) return null;
+  const withClips = arr.tracks.filter(t => t.clips?.length);
+  if (!withClips.length && !arr.locators?.length) return null;
+  const lines = [];
+  if (arr.locators?.length) {
+    lines.push(`Locators: ${arr.locators.map(l => `${l.time}b "${esc(l.name)}"`).join(', ')}`);
+  }
+  for (const t of withClips) {
+    const clips = t.clips.map(c => `${c.start}-${c.end}b "${esc(c.name)}"${c.hasEnvelopes ? ' env' : ''}`);
+    lines.push(`  ${esc(t.name)}: ${clips.join(' | ')}`);
+  }
+  return lines.join('\n');
+}
+
+/**
  * Reset all in-memory session state.
  * Called when switching project or conversation so the next initConversation()
  * starts from a clean slate and reads everything fresh from Live.
@@ -306,5 +372,5 @@ module.exports = {
   fetchBrowser, getBrowser, invalidateBrowser,
   getSessionState, setSessionState,
   resetAll,
-  formatSessionForPrompt, formatDevicesForPrompt,
+  formatSessionForPrompt, formatDevicesForPrompt, formatClipLayout, formatArrangement,
 };

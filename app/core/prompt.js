@@ -58,7 +58,7 @@ function _formatBrowserList(list) {
  */
 function buildSystemPrompt(opts) {
   const { project, session, trackDetails = [], ragChunks = [],
-          clipData, freshDetailNames = new Set(),
+          clipData, arrangementData = null, readResults = null, freshDetailNames = new Set(),
           deviceChanges = null } = opts;
 
   const ctx           = context.assembleContext(project, freshDetailNames);
@@ -89,8 +89,18 @@ function buildSystemPrompt(opts) {
       ? 'Device list not yet scanned (initial sync pending). Use device names visible in session overview.'
       : 'Bridge not connected.';
 
-  const clipBlock = clipData
-    ? `CLIP LAYOUT (session view slots for relevant tracks):\n${JSON.stringify(clipData, null, 2)}`
+  const clipFmt   = sync.formatClipLayout(clipData);
+  const clipBlock = clipFmt
+    ? `CLIP LAYOUT (Session View slots, ALL tracks, read fresh this turn):\n${clipFmt}`
+    : null;
+
+  const arrFmt   = sync.formatArrangement(arrangementData);
+  const arrBlock = arrFmt
+    ? `ARRANGEMENT (clips start-end in beats, locators; read fresh this turn):\n${arrFmt}`
+    : (arrangementData ? 'ARRANGEMENT: empty (no clips, no locators).' : null);
+
+  const readBlock = readResults
+    ? `READ RESULTS (data returned by the read actions you executed last turn — this is real data from Live):\n${readResults}`
     : null;
 
   const ragBlock = rag.formatForPrompt(ragChunks);
@@ -102,7 +112,8 @@ function buildSystemPrompt(opts) {
     `Never invent session content. Only reference data shown below in SESSION OVERVIEW and DEVICE PARAMETERS sections.`,
     `If DEVICE PARAMETERS are shown for a track, you HAVE full access to those parameter values — analyze and modify them directly. Never say you can't access device internals if the parameters are listed.`,
     `If a track's device parameters are NOT shown below, proceed with available actions (mixer actions don't need device parameters). NEVER tell the producer to "ask again" — always attempt to act on their intent. Exception: if the requested operation is fundamentally unsupported by Ableton's API (see CONSTRAINTS below), say so directly and offer what IS possible instead.`,
-    `Addie's capabilities: (1) Read any track's devices and parameters. (2) Modify any parameter value. (3) Load/delete/move/bypass devices. (4) Create, delete, rename, duplicate, group tracks. (5) Set volume, pan, sends, mute, solo on any track. (6) Set input/output routing. (7) Create/delete return tracks. (8) Control transport (tempo, loop). (9) Create clips, write MIDI notes. (10) Create and read automation envelopes. (11) Read Drum Rack pad maps for accurate drum programming. You have FULL control over Live within these capabilities.`,
+    `Addie's capabilities: (1) Read any track's devices and parameters. (2) Modify any parameter value. (3) Load/delete/move/bypass devices. (4) Create, delete, rename, duplicate, group tracks. (5) Set volume, pan, sends, mute, solo on any track. (6) Set input/output routing. (7) Create/delete return tracks. (8) Control transport (tempo, loop). (9) Create clips, write and READ MIDI notes (get_clip_notes returns the notes to you next turn). (10) Create and read clip automation envelopes. (11) Read Drum Rack pad maps for accurate drum programming. (12) Build the Arrangement: place Session clips (with their envelopes) at bar positions, create MIDI clips directly in the Arrangement, add locators. (13) Save notes to the project (addie-notes.md) or globally (producer.md) with save_note. You have FULL control over Live within these capabilities.`,
+    `SESSION OVERVIEW lists every track's device chain. Before loading a device, check that chain — never insert a device that is already there unless the producer asked for a second instance.`,
     ``, constraints.buildConstraintsPrompt(), ``,
     ``, _buildActionFormat(), ``,
     `Bridge: ${bridge.isDetected() ? 'connected' : 'not connected'}`,
@@ -111,7 +122,9 @@ function buildSystemPrompt(opts) {
 
   if (changesBlock) { blocks.push(''); blocks.push(changesBlock); }
   if (devicesBlock) { blocks.push(''); blocks.push(devicesBlock); }
-  if (clipBlock)  { blocks.push(''); blocks.push(clipBlock); }
+  if (clipBlock)    { blocks.push(''); blocks.push(clipBlock); }
+  if (arrBlock)     { blocks.push(''); blocks.push(arrBlock); }
+  if (readBlock)    { blocks.push(''); blocks.push(readBlock); }
 
   blocks.push('', `--- INSTALLED DEVICES ---`, browserBlock);
 
@@ -256,6 +269,39 @@ get_clip_notes | TrackName | slotIndex
 \`\`\`action
 create_scene
 \`\`\`
+get_clip_notes is a READ action: its notes come back to you in READ RESULTS on the next turn (and in the wrap-up). Use it whenever you need to see what a clip actually contains.
+
+ARRANGEMENT VIEW:
+\`\`\`action
+get_arrangement
+\`\`\`
+\`\`\`action
+arrangement_place_clip | TrackName | slotIndex | beat
+\`\`\`
+\`\`\`action
+arrangement_create_midi_clip | TrackName | startBeat | lengthBeats | ClipName | pitch:start:duration:velocity, ...
+\`\`\`
+\`\`\`action
+arrangement_delete_clip | TrackName | startBeat
+\`\`\`
+\`\`\`action
+set_locator | beat | Name
+\`\`\`
+- Positions are in beats from the start of the song. In 4/4, bar N starts at beat (N-1)*4 (bar 1 = 0, bar 9 = 32, bar 17 = 64).
+- arrangement_place_clip copies a Session clip INCLUDING its clip envelopes. This is how arrangement dynamics are built: write the variation (filter sweep, volume ride, send throw) as a clip envelope on a Session clip, then place that clip at the section where it belongs.
+- Note start times inside arrangement_create_midi_clip are relative to the clip start.
+- The current Arrangement is listed under ARRANGEMENT. Never place a clip over an existing one on the same track unless asked — check start/end first.
+
+NOTES (persistent memory):
+\`\`\`action
+save_note | project | text to remember
+\`\`\`
+\`\`\`action
+save_note | global | text to remember
+\`\`\`
+- project → appended to this project's addie-notes.md (loaded in every conversation of this project).
+- global → appended to producer.md (loaded in every project). Use it for standing rules the producer wants everywhere.
+- The text may span several lines and contain markdown tables. Use save_note whenever the producer asks you to remember, record, document or report something for future sessions — never ask them to paste it themselves.
 
 AUTOMATION:
 \`\`\`action
@@ -278,21 +324,17 @@ MIDI COMPOSITION:
 - DRUM TRACKS: See constraint drum-rack-pad-naming for how to handle pad mapping.
 - MELODIC: C4=60, D4=62, E4=64, F4=65, G4=67, A4=69, B4=71, C5=72.
 - Eighth note=0.5 beats, quarter=1 beat, half=2 beats, whole=4 beats.
-- Always create_clip first in a separate block, then set_clip_notes. See constraint create-clip-before-set-clip-notes — includes slot selection and length rules.
-- See constraint clip-slot-index-from-clip-layout for slotIndex rules.
+- Always create_clip first in a separate block, then set_clip_notes, then set_clip_name — all in the SAME batch. See constraint clip-slot-index-from-clip-layout for slot selection and length rules.
 
-⚠ COMPOSITION RULE — MELODIC CLIPS:
-Before emitting set_clip_notes for any melodic clip, write the full note list in your response text in this exact format:
-  Clip [N] — [name/description]:
-  | beat | note | MIDI | dur | vel |
-  | 0    | E4   | 64   | 1   | 100 |
-  | 1    | G4   | 67   | 1   | 95  |
-  ...
-The set_clip_notes action block MUST be a direct transcription of that table — same pitches, same start times, same durations. No divergence allowed. If the plan and the action differ, the action is wrong.
+⚠ NOTES ARE NOT PROSE: Never list notes, note tables, or the contents of action blocks in your response text — the producer sees every action in the UI, and duplicating them doubles the output and gets replies cut off. Describe the musical idea in 1-3 sentences (key, rhythm, register, how it sits against the other parts) and put the notes only in set_clip_notes.
+
+⚠ BATCH SIZE: Keep one reply to at most ~25 action blocks and keep long note lists to what the task needs. If the work is bigger (a full arrangement, many clips), do a coherent first part and say in one sentence what the next message will do.
 
 AUTOMATION:
 - points: beat:value pairs in display units matching the parameter's scale.
 - Example — sweep filter over 4 bars: create_automation | Lead | 0 | Auto Filter | Frequency | points: 0:500, 16:5000
+- Example — fade a section in over 8 bars: create_automation | Pads | 2 | mixer | volume | points: 0:-40, 32:-12
+- Units: always send display units with their unit ("400 ms", "1.5 s", "2.5 kHz", "-12 dB"). Labels like "A"/"Auto" are accepted for parameters whose display shows them.
 - slotIndex matches the slot where the clip lives — use the same index from create_clip or CLIP LAYOUT.
 - Read existing automation before writing to avoid overwriting intentional envelopes.
 
@@ -344,15 +386,21 @@ function buildRagQuery(userMessage, trackDetails) {
   return parts.join(' ');
 }
 
+/**
+ * Parse the markdown chat log into { role, content } messages.
+ * Each entry starts with "### **You** — 10:42:01" / "### **Addie** — …";
+ * the rest of that header line (the timestamp) is dropped.
+ * The full history is returned — callers select by size (chat.js _selectHistory).
+ */
 function parseChatHistory(chatMd) {
   const messages = [];
-  const blocks   = chatMd.split(/###\s+\*\*(You|Addie)\*\*/);
+  const blocks   = chatMd.split(/^###\s+\*\*(You|Addie)\*\*/m);
   for (let i = 1; i < blocks.length; i += 2) {
     const role    = blocks[i].trim() === 'You' ? 'user' : 'assistant';
-    const content = (blocks[i + 1] || '').replace(/^[^\w]*/, '').trim();
+    const content = (blocks[i + 1] || '').replace(/^[^\n]*\n/, '').trim();
     if (content) messages.push({ role, content });
   }
-  return messages.slice(-40);
+  return messages;
 }
 
 module.exports = { buildSystemPrompt, buildRagQuery, parseChatHistory };

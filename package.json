@@ -1,6 +1,6 @@
 {
   "name": "addie",
-  "version": "0.1.10",
+  "version": "0.2.0",
   "description": "AI producer assistant for Ableton Live",
   "author": "Amadeo de la Parra",
   "main": "electron/main.js",
@@ -31,6 +31,11 @@
         "from": "build-bin/",
         "to": "rag-bin/",
         "filter": ["query_index", "query_index.exe"]
+      },
+      {
+        "from": "control_surface/",
+        "to": "control_surface/",
+        "filter": ["*.py"]
       }
     ],
     "win": {

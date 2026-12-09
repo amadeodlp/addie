@@ -772,6 +772,10 @@ function appendMessage(role, text, _unused = null, provider = null) {
   // Strip any leftover action blocks (server strips them from finalText,
   // but this catches chat history reloads from disk)
   cleanText = cleanText.replace(/```action\n[\s\S]+?\n```/g, "")
+  // Execution results are logged for the LLM's memory, not for display
+  cleanText = cleanText.replace(/```results\n[\s\S]*?\n```/g, "")
+  // An unterminated action block (cut-off reply in an old log) is never shown
+  cleanText = cleanText.replace(/```action[\s\S]*$/g, "")
   cleanText = cleanText.replace(/\n{3,}/g, "\n\n").trim()
 
   // Think block toggle

@@ -89,9 +89,10 @@ addie/
 │   ├── config.js            Config load/save with deep merge
 │   ├── core/
 │   │   ├── chat.js          Pipeline orchestration, action confirmation gate
-│   │   ├── actions.js       Action execution, per-action resync, retry
+│   │   ├── actions.js       Action execution, per-action resync, retry, read results, save_note
+│   │   ├── actionSyntax.js  Action block parsing, name escaping (| → ¦), truncation helpers
 │   │   ├── prompt.js        System prompt construction
-│   │   ├── sync.js          Session state: fetchSession, fetchTrackDetails, browser
+│   │   ├── sync.js          Session state: fetchSession, fetchTrackDetails, browser, prompt formatters
 │   │   └── constraints.js   Single source of truth for all Ableton behavioral rules
 │   ├── intelligence/
 │   │   ├── reasoning.js     reason() — semantic track resolution
@@ -106,7 +107,8 @@ addie/
 │   │   └── memory.js        Producer pattern learning → producer.md
 │   └── plugins/
 │       ├── presets.js       .adg preset registry + browser_insert intercept
-│       └── automation.js    Breakpoint math for automation envelopes
+│       ├── abletonOptions.js  Options.txt management (plug-in auto-populate threshold)
+│       └── automation.js    Breakpoint shape generators (not used by the action pipeline)
 ├── control_surface/
 │   ├── __init__.py          Ableton entry point (create_instance)
 │   ├── addie.py             ControlSurface class, command queue, dispatch
@@ -286,6 +288,11 @@ Everything is wrapped in a try/except. Individual command failures return `{'err
 **Automation:**
 `create_automation`, `read_automation`, `clear_automation`
 
+**Arrangement View:**
+`get_arrangement` (clips per track + locators), `arrangement_place_clip` (copy a Session clip, with its clip envelopes, to a beat — `Track.duplicate_clip_to_arrangement`), `arrangement_create_midi_clip` (`Track.create_midi_clip`, Live 12.1.10+, optional notes and name), `arrangement_delete_clip` (by start beat), `set_locator` (create/rename a cue point at a beat; requires transport stopped)
+
+What the LOM does not allow, and Addie therefore does not attempt: writing Arrangement track-automation lanes, writing envelopes on clips already in the Arrangement (`automation_envelope` returns None there), and audio clip fades. Arrangement dynamics are built by writing clip envelopes on Session clips and placing those clips.
+
 **Excluded from LLM dispatch (real-time/recording operations):**
 `play`, `stop`, `tap_tempo`, `fire_clip`, `stop_clip`, `fire_scene`, `arm_track`, `set_crossfade`
 
@@ -311,7 +318,7 @@ Warp mode can be set alongside any marker operation (0=Beats, 1=Tones, 2=Texture
 
 `handlers.py` has two serialization modes:
 
-- **`_serialize_track_tier1`** (mixer only) — index, type, name, muted, solo, volume+display, pan+display, sends, routingTarget. No devices. Used for the session overview.
+- **`_serialize_track_tier1`** (mixer + chain) — index, type, name, muted, solo, volume+display, pan+display, sends, routingTarget, and `devices` (name + enabled for each device on the track, no parameters). Used for the session overview, so every track's chain is always visible to the LLM.
 - **`_serialize_track`** (full) — everything above plus all device parameters. Each parameter: `{ value, min, max, display, is_quantized, value_items, scale }`. Racks are recursively traversed — inner devices get full parameter dicts.
 
 ### Rack traversal
@@ -403,17 +410,32 @@ Addie reads session data in two shapes, both via the Python bridge.
 
 ### Session overview (`fetchSession`)
 
-Calls `snapshot_tier1` — mixer state and track list for all tracks, no device parameters. Contains tempo, track names, types, muted/solo state, volume, pan, sends, routing targets, and mixer scale probes. Used in every prompt as the session overview.
+Calls `snapshot_tier1` — mixer state, track list and device chain (names only) for all tracks. Contains tempo, track names, types, muted/solo state, volume, pan, sends, routing targets, device chains and mixer scale probes. Used in every prompt as the session overview.
 
 ```
-Tempo: 120 BPM | 6 tracks | Returns: A-Reverb, B-Delay
+Tempo: 120 BPM (live value …) | 6 tracks | Returns: A-Reverb ¦ EQ Eight, B-Delay
+Send slots: send_A → A-Reverb ¦ EQ Eight, send_B → B-Delay
 Volume scale (raw→display): 0.0000=-inf dB | ... | 1.0000=6.0 dB
 
-AUDIO:
-  Kick  [vol:-6.0 dB (raw:0.7100)]
-  Bass  [vol:-4.0 dB (raw:0.7500) →Drum Bus]
 MIDI:
-  3-Addie - Diva  [vol:0.0 dB (raw:0.8500)]
+  Bass  [vol:-5.0 dB (raw:0.7500)]
+      chain: Addie - Diva → Saturator → Glue Compressor
+```
+
+### Name escaping
+
+Live can produce names containing `|` (e.g. an auto-named return "A-Reverb | EQ Eight"), which would collide with the pipe-delimited action syntax. `actionSyntax.js` escapes every name shown to the LLM (`|` → `¦`) and unescapes every field parsed out of an action before it reaches the bridge. Action bodies stay escaped while they are patched inside a batch.
+
+### Clip layout and Arrangement (`get_clips`, `get_arrangement`)
+
+Both are read for ALL tracks on every message and formatted compactly:
+
+```
+CLIP LAYOUT
+  Drum Kit: 0 "Beat Main" 32b env | 1 "Beat 2" 32b | free: 2-7
+ARRANGEMENT
+Locators: 0b "Intro", 64b "Drop 1"
+  Drum Kit: 0-32b "Beat Lift" | 32-64b "Beat Main" env
 ```
 
 ### Track details (`fetchTrackDetails`)
@@ -434,8 +456,8 @@ Calls `browser_list` — full installed device list organized by category (VST/A
 
 ### Session lifecycle
 
-- **`resetAll()`** — clears all four caches (`_session`, `_browserList`, `_annotatedState`, `_fullSnapshot`). Called by `initConversation()` at the start of every conversation open/switch so the next sync reads completely fresh data.
-- **`clearSession()`** — nulls `_session` and `_fullSnapshot` only. Called after structural changes (create/delete/group tracks, create/delete return tracks, rename track) that invalidate the track list. The next message detects `getSession() === null` and re-fetches without touching the browser cache.
+- **`resetAll()`** — clears all four caches (`_session`, `_browserList`, `_annotatedState`, `_fullSnapshot`). Called by `initConversation()` on project switch so the next sync reads completely fresh data.
+- **`clearSession()`** — nulls `_session` and `_fullSnapshot`. Called after structural changes (create/delete/group tracks, create/delete return tracks, rename track). Each message checks the two caches **independently**: a missing session overview is re-fetched, and a missing full snapshot is re-read — even if the overview was already re-fetched mid-batch (by the post-insert rename check or the pre-execution review). Device parameters for every track are therefore always present in the prompt.
 - On bridge disconnect, `clearSession()` is called so the next reconnect starts fresh.
 - `fetchTrackDetails()` always fetches directly from Live — no cache, no dirty tracking.
 
@@ -445,34 +467,28 @@ Calls `browser_list` — full installed device list organized by category (VST/A
 
 Every user message goes through this pipeline in `core/chat.js`:
 
+All pipeline work — chat messages, confirmations and cancellations — runs through one serial queue in `server.js`. A message sent while a batch is executing waits for it; a new message while a plan is still awaiting confirmation cancels that plan.
+
 ```
 User message
     │
     ▼
-Step 1 — Lazy project sync
-    Sync runs once per project per app session, on the first message sent to
-    that project. _syncedProject tracks which project has been synced.
-    handleChat checks two cases:
-      A. _syncedProject !== project → full sync (fetchSession + fetchBrowser
-         + snapshot). Sets _syncedProject = project.
-      B. _syncedProject === project but getSession() === null (structural action
-         cleared it mid-conversation) → lightweight recovery: fetchSession() +
-         snapshot() only. Browser cache untouched.
-    Switching conversations within the same project does NOT re-sync.
-    If neither case applies, this step is a no-op.
+Step 1 — Sync / self-heal
+    A. _syncedProject !== project → full sync (fetchSession + fetchBrowser
+       + snapshot). Runs once per project per app session.
+    B. Otherwise: the session overview is re-read every message (cheap:
+       tempo, mixer, routing, chains), and if the full snapshot is missing
+       (cleared by a structural action) → snapshot().
     │
     ▼
 Step 2 — RAG retrieval
     Local cosine similarity search (~2ms, no network)
-    Runs per message — topics shift within sessions
     │
     ▼
 Step 3 — reason() [intelligence/reasoning.js]
-    Cheap LLM call (~80 tokens max)
+    Cheap LLM call (120 tokens max)
     Input: session overview + recent message history
-    Output: { tracks: string[], need_action: boolean }
-    Handles pronoun resolution and semantic references
-    ("the muddy low end" → ["Kick", "Bass", "Sub"])
+    Output: { tracks: string[], need_action, refresh }
     │
     ▼
 Step 4 — Deterministic name-match
@@ -480,28 +496,33 @@ Step 4 — Deterministic name-match
     Union with reason() tracks, cap at 8
     │
     ▼
-Step 5 — fetchTrackDetails for relevant tracks
-    Always fetches fresh from Live — no cache
-    Clip data fetched alongside (always — needed for MIDI and automation)
+Step 5 — Fresh reads
+    fetchTrackDetails for targeted tracks (full snapshot fills in the rest)
+    get_clips and get_arrangement for ALL tracks
     │
     ▼
-Step 6 — Main LLM call
-    buildSystemPrompt: session + devices + clips + browser + RAG + producer context
-    llm.chat(history + userMessage, systemPrompt)
+Step 6 — Main LLM call (max 8192 tokens)
+    History: the most recent messages that fit a 60k-character budget
+    (error banners and cancellations dropped, same-role messages merged).
+    READ RESULTS from the previous batch are injected once.
+    If the reply is truncated (finish_reason length/max_tokens): one retry
+    with a smaller-batch instruction; if still truncated, nothing executes
+    and the producer is told to split the request.
     │
     ▼
 Step 7 — Action confirmation gate
-    If actions present: send plan text + action_pending to UI
-    Execution pauses until user confirms or cancels
+    Unterminated action blocks are stripped; plan text (if any) is shown,
+    action_pending is sent. Execution waits for confirm/cancel.
     │
     ▼
-Step 8 — Action execution [core/actions.js]
-    executeActions() — see Section 9
+Step 8 — Action execution [core/actions.js] — see Section 9
     │
     ▼
-Step 9 — Wrap-up
-    Follow-up LLM call with actual results
-    Summary sent to UI + saved to conversation log
+Step 9 — Wrap-up (max 1200 tokens)
+    Follow-up LLM call with the result lines, read data, and a SESSION
+    OVERVIEW re-read from Live after execution. Replies in the producer's
+    language. The log stores the wrap-up plus a ```results block (result
+    lines + read data) that the UI hides and later turns read as history.
 ```
 
 ### System prompt structure
@@ -514,13 +535,19 @@ Step 9 — Wrap-up
 Bridge: connected | not connected
 
 --- SESSION OVERVIEW ---
-[Mixer state: tempo, all tracks with volume/pan/sends/routing]
+[Mixer state + device chain for every track]
 
-DEVICE PARAMETERS (relevant tracks — fresh from Ableton this turn)
-[Full device chains with parameters for targeted tracks]
+DEVICE PARAMETERS
+[Full parameters: targeted tracks fresh this turn, all others from the snapshot]
 
 CLIP LAYOUT
-[Session view slot data for targeted tracks, if available]
+[Session slots for ALL tracks, compact, with free slots]
+
+ARRANGEMENT
+[Arrangement clips per track (start-end in beats) + locators]
+
+READ RESULTS   ← only after a batch that contained read actions
+[Data returned by get_clip_notes / read_automation / get_routing_options / get_arrangement]
 
 --- INSTALLED DEVICES ---
 [Browser list by category]
@@ -573,6 +600,15 @@ For each action block in the LLM reply:
 7. On failure: one LLM-assisted retry via `analyzeAndCorrectAction()`
 8. If a structural command still fails after retry: set halt flag — all remaining actions are skipped
 
+`save_note` is executed locally (no bridge): `save_note | project | text` appends to the project's `knowledge/addie-notes.md`, `save_note | global | text` appends to `producer.md`. The text is everything after the second pipe, verbatim, so markdown tables survive.
+
+### Read actions
+
+`get_clip_notes`, `read_automation`, `get_routing_options` and `get_arrangement` return data. Their payload is formatted compactly (`_formatReadData`; notes as `pitch:start:dur:vel`, capped at 6000 chars per action) and:
+- shown to the wrap-up call, and
+- injected once into the next turn's prompt as READ RESULTS, and
+- stored in the conversation log's hidden ```results block.
+
 ### Structural vs. non-structural failures
 
 **Structural commands** (`browser_insert`, `delete_device`, `move_device`, `create_track`, `delete_track`, `duplicate_track`, `group_tracks`, `ungroup_tracks`, `create_return`, `delete_return`, `freeze_track`, `flatten_track`) mutate the session topology. If one fails, the device chain or track list is no longer what the rest of the batch was planned against. Execution halts — remaining actions are marked `skipped` rather than attempted.
@@ -592,6 +628,8 @@ If a name is ambiguous (two devices with the same name on one track), the bridge
 ### Error correction
 
 `analyzeAndCorrectAction()` sends the failed action + error to a cheap LLM call. For "parameter not found" errors, it fetches the actual device list from the track by name — showing all devices and their inner devices — and includes it as context. If the device itself wasn't found, the hint lists every device on the track so the LLM can target the right one. Returns a corrected pipe-delimited action string or `NO_FIX`.
+
+Two gates apply to the correction: it must be the same command as the original, and it must have at least the command's minimum field count (`MIN_FIELDS`) — malformed corrections such as `param_set |` are rejected instead of executed.
 
 ### Read-back verification
 
@@ -633,6 +671,16 @@ The LLM targets `-20` and the bridge resolves it to the correct raw value.
 
 Raw internal values are never sent. The bridge resolves display values to raw via binary search on the parameter's scale.
 
+### Units and labels
+
+Live mixes units inside one parameter's range (an envelope time shows "0.39 ms" … "400 ms" … "1.50 s" … "20.0 s"). `_normalized_number()` converts every display string and every target to a base unit before comparing — time to milliseconds, frequency to Hz (`k` prefix) — so "400 ms", "0.4 s" and "1.5 s" all resolve correctly and the binary search stays monotonic.
+
+Non-numeric targets on continuous parameters ("A"/"Auto" on Glue Compressor Release, "Off", "-inf") are resolved by `_match_display_label()`, which scans `str_for_value()` across the range for an exact or unique-prefix match.
+
+### Automation values
+
+`create_automation` points use the same display units as `param_set` (`points: 0:-40, 16:2.5 kHz, 32:-inf`). Each point is converted to raw through the parameter's display scale (falling back to a raw number only when the value cannot be read as display). Because `AutomationEnvelope.insert_step()` writes flat steps, every segment between two points is subdivided into 1/16-note steps with linear interpolation in raw space — fades and sweeps are ramps, not staircases.
+
 ---
 
 ## 11. LLM Integration
@@ -657,10 +705,18 @@ Set endpoint to `http://localhost:11434/v1` (Ollama) or `http://localhost:1234/v
 
 | Call | Model | Max tokens | Purpose |
 |---|---|---|---|
-| `reason()` | Configured model | 80 | Semantic track resolution |
-| Main chat | Configured model | 4096 | Response + action generation |
+| `reason()` | Configured model | 120 | Semantic track resolution |
+| Main chat | Configured model | 8192 | Response + action generation |
+| Plan review | Configured model | 300 | Pre-execution check (only when names are unresolved) |
 | `analyzeAndCorrectAction()` | Configured model | 200 | Error correction |
-| Wrap-up | Configured model | 400 | Post-execution summary |
+| Wrap-up | Configured model | 1200 | Post-execution summary |
+
+### Response handling
+
+- `chat()` returns `finishReason` and `truncated` (`length` / `max_tokens`). The pipeline never executes a truncated reply (see Section 8).
+- Transient provider errors (408/409/429/5xx/529 "overloaded", dropped connections) are retried with backoff (2 s, 6 s, 15 s) before an error reaches the chat.
+- On a 404 for an unknown model id, the error lists the model ids the endpoint actually serves.
+- Error banners ("⚠ …") are kept in the log for the producer but excluded from the history sent to the LLM.
 
 ---
 
@@ -697,7 +753,7 @@ Each project in `projects/<n>/` has:
 - `session.md` — structural session snapshot, updated on every sync (no LLM required). Contains tempo, track list, mixer state, and device names per track. Also updated by the LLM-powered `annotateSession()` when that runs.
 - `templates.md` — auto-detected session templates (append-only)
 - `conversations/` — one `.md` + `.json` per conversation
-- `knowledge/` — user-added reference files injected into every prompt
+- `knowledge/` — reference files injected into every prompt. `addie-notes.md` is created with the project and is also where Addie writes `save_note | project | …`
 
 ### Sync lifecycle
 
@@ -711,7 +767,7 @@ On bridge disconnect, `resetConversation()` sets `_syncedProject = null` so the 
 
 `context.updateSessionFromSync(project, tier1, snapshot)` writes fresh structural data to `session.md` after every full sync (diff-checked, no write if nothing changed).
 
-Chat turns are buffered in memory and only written to disk on explicit save (Ctrl+S or confirmed close). Conversation files are append-only markdown.
+Chat turns are buffered in memory and flushed to disk at the end of every turn (and on Ctrl+S / close). Conversation files are append-only markdown: each entry is `### **You** — <time>` or `### **Addie** — <time>` followed by the text. After an executed batch, the Addie entry holds the wrap-up followed by a ```results block (result lines + read data); the UI hides that block and `parseChatHistory()` keeps it so later turns know exactly what was executed.
 
 ### Producer context assembly
 
@@ -728,7 +784,11 @@ The `freshDetailNames` set tells the assembler which tracks have current device 
 
 ## 15. Third-Party Plugin Parameter Access
 
-VST/AU plugins run in their own process. Ableton only exposes parameters it has been explicitly told about via **Configure mode** — clicking Configure in the device panel, then touching each parameter in the plugin's GUI adds it to Ableton's parameter list.
+VST/AU plugins run in their own process. Ableton only exposes parameters it has been explicitly told about via **Configure mode** — clicking Configure in the device panel, then touching each parameter in the plugin's GUI adds it to Ableton's parameter list. A Configure list holds at most 128 parameters.
+
+### Auto-populate threshold (Options.txt)
+
+Live automatically exposes **all** parameters of a plug-in that has ≤ N parameters, where N is `-_PluginAutoPopulateThreshold` in Live's `Options.txt` (default 64, max 128). `plugins/abletonOptions.js` sets it to 128 in every Live 11/12 Preferences folder when the control surface is installed (onboarding or Settings). It adds or raises the line, never removes other options. It takes effect after Live restarts and applies to newly loaded plug-in instances.
 
 ### The Rack wall
 
@@ -912,6 +972,10 @@ This is transparent on Live 11/12 where the argument is accepted normally.
 
 Both branches are already in place and the install handler in `server.js` uses paths passed from Electron via IPC — no hardcoded platform paths in the Node layer.
 
+**Control surface packaging and updates:**
+- Packaged builds ship `control_surface/*.py` as an unpacked extra resource (`resources/control_surface`), because it must be copied as plain files into Ableton. `/api/install-control-surface` reads from there (falling back to the repo folder in dev).
+- On every launch, `syncInstalledControlSurface()` in `electron/main.js` finds any existing `Addie` folder in Ableton's MIDI Remote Scripts (case-insensitive), compares each `.py` file byte-for-byte with the bundled copy and overwrites the stale ones. It never creates the folder — first install stays explicit. Ableton picks up the new code on its next start.
+
 ### Known limitations by version
 
 | Area | Live 11 | Live 12 |
@@ -1052,7 +1116,7 @@ Example — the track rename rule:
 
 | id | category | summary |
 |---|---|---|
-| `session-view-only-scope` | global | Addie operates exclusively in Session View |
+| `session-first-arrangement-by-placement` | global | Clips and envelopes are built in Session View; the Arrangement is built by placing them |
 | `track-rename-on-instrument-load` | ableton-behavior | Ableton auto-renames MIDI tracks on instrument load (default name only) |
 | `track-delete-reorders-session` | ableton-behavior | Deleting a track shifts all subsequent track positions |
 | `browser-insert-loads-at-end-of-chain` | ableton-behavior | browser_insert always appends to the end of the device chain |
@@ -1067,7 +1131,9 @@ Example — the track rename rule:
 | `no-samples-in-pads` | api-limit | No file-path sample assignment in Drum Rack, Simpler, or Sampler |
 | `no-move-clip-between-tracks` | api-limit | Clips are track-local — no cross-track move/copy |
 | `group-tracks-must-be-contiguous` | api-limit | group_tracks fails if selected tracks are not adjacent |
-| `automation-clip-envelopes-only` | api-limit | Automation is per-clip (clip envelopes), not Arrangement-wide |
+| `automation-clip-envelopes-only` | api-limit | Automation is per-clip (clip envelopes); no Arrangement lanes, no envelopes on Arrangement clips, no audio fades |
+| `arrangement-positions-in-beats` | api-limit | Arrangement positions are absolute beats; bar N = (N-1)*4 in 4/4 |
+| `return-name-no-letter-prefix` | api-limit | Never put "A-"/"B-"… in return names — Live adds the letter |
 | `warp-markers-audio-clips-only` | api-limit | Warp marker commands fail on MIDI clips |
 | `flatten-is-irreversible` | api-limit | flatten_track permanently removes MIDI and devices |
 | `set-track-delay-not-on-master-return` | api-limit | set_track_delay fails on master and return tracks |

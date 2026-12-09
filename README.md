@@ -78,6 +78,7 @@ app/
 ├── core/
 │   ├── chat.js            ← Pipeline orchestration, action confirmation gate
 │   ├── actions.js         ← Action execution with per-action track re-read
+│   ├── actionSyntax.js    ← Action parsing, name escaping, truncation helpers
 │   ├── prompt.js          ← System prompt construction
 │   ├── sync.js            ← Session state: fetchSession, fetchTrackDetails, browser
 │   └── constraints.js     ← Single source of truth for all Ableton behavioral rules
@@ -94,7 +95,8 @@ app/
 │   └── memory.js          ← Producer pattern learning → producer.md
 └── plugins/
     ├── presets.js          ← .adg preset registry + browser_insert intercept
-    └── automation.js       ← Breakpoint math for automation envelopes
+    ├── abletonOptions.js   ← Options.txt: plug-in parameter auto-populate (128)
+    └── automation.js       ← Breakpoint shape generators
 ```
 
 ## Control surface (control_surface/)
@@ -139,20 +141,18 @@ On the first message after opening a conversation, Addie reads the following fro
 - **Device parameters** — full parameter values for every device on every track, including devices inside Racks and inner device parameters
 - **Installed devices** — the full browser list (VST/AU plugins, Ableton instruments, effects, packs, user library)
 
-**Not read at initial sync:**
-- Clip layout and MIDI note content — fetched per-message for relevant tracks only
-- Automation envelopes — same, fetched on demand
-- Arrangement length — not currently exposed by the bridge
-
 ### Per-message updates
 
-On each subsequent message, Addie identifies which tracks the user is referring to (via semantic reasoning + name matching), then fetches fresh device parameters and clip data for those tracks specifically before answering or planning actions.
+Every message re-reads from Live:
+- **Session overview** — tempo, mixer, routing and every track's device chain
+- **Clip layout** (Session View) and the **Arrangement** (clips + locators) for all tracks
+- **Device parameters** for the tracks you're talking about (semantic reasoning + name matching); every other track uses the full snapshot, which is re-read automatically after structural changes
 
-**Important:** the mixer-level data (volume, pan, sends, routing, tempo) is not re-read per message — it reflects the state at initial sync. If you change the volume of a track manually in Ableton between two messages, Addie won't see that change until the next session sync. Device parameters for the tracks you're talking about are always fresh.
+MIDI notes and automation envelopes are read on demand (`get_clip_notes`, `read_automation`); their data comes back to Addie on the next turn.
 
-### After structural changes
+### Arrangement View
 
-If Addie performs a structural action mid-conversation (create/delete/group tracks, create/delete return tracks), the session track list is cleared. The next message re-fetches it automatically before building the prompt.
+Addie writes notes and automation into Session clips and builds the Arrangement by placing those clips (envelopes included) at bar positions, creating MIDI clips directly in the Arrangement, and adding locators. Live's API cannot write Arrangement automation lanes or audio clip fades, so section dynamics live in the placed clips' envelopes.
 
 ## How action batches work
 

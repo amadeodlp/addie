@@ -30,7 +30,7 @@ const PROVIDERS = [
     name: 'Anthropic',
     detect: (key) => key.startsWith('sk-ant-'),
     baseURL: 'https://api.anthropic.com/v1',
-    defaultModel: 'claude-haiku-4-5-20251001',
+    defaultModel: 'claude-haiku-4-5',
     notes: 'Anthropic API direct.',
   },
   {
@@ -224,20 +224,49 @@ async function chat({ apiKey, baseURL, modelId, messages, systemPrompt, maxToken
       ? [{ role: 'system', content: systemPrompt }, ...messages]
       : [...messages];
 
-    const response = await client.chat.completions.create({
-      model,
-      max_tokens: maxTokens,
-      messages: allMessages,
-    });
+    // Transient provider errors (overloaded, rate limit, 5xx, dropped
+    // connection) are retried with backoff instead of ending the turn.
+    const BACKOFF_MS = [2000, 6000, 15000];
+    let response;
+    for (let attempt = 0; ; attempt++) {
+      try {
+        response = await client.chat.completions.create({
+          model,
+          max_tokens: maxTokens,
+          messages: allMessages,
+        });
+        break;
+      } catch (err) {
+        const status    = err.status || 0;
+        const transient = [408, 409, 429, 500, 502, 503, 504, 529].includes(status)
+          || /overloaded|ECONNRESET|ETIMEDOUT|socket hang up|Connection error/i.test(err.message || '');
+        if (!transient || attempt >= BACKOFF_MS.length) throw err;
+        console.warn(`[llm] ${provider.name} transient error (${status || err.message}) — retry ${attempt + 1} in ${BACKOFF_MS[attempt]} ms`);
+        await new Promise(r => setTimeout(r, BACKOFF_MS[attempt]));
+      }
+    }
 
+    const choice       = response.choices?.[0] || {};
+    const finishReason = choice.finish_reason || null;
     return {
-      text:     response.choices[0].message.content,
-      provider: provider.name,
+      text:      choice.message?.content || '',
+      provider:  provider.name,
       model,
-      error:    false,
+      error:     false,
+      finishReason,
+      // 'length' (OpenAI-compatible) / 'max_tokens' (Anthropic) → output was cut
+      truncated: finishReason === 'length' || finishReason === 'max_tokens',
     };
   } catch (err) {
-    const friendly = friendlyError(err, provider);
+    let friendly = friendlyError(err, provider);
+    // Unknown model id → list what the endpoint actually serves.
+    if (/404/.test(err.message || '') && /model/i.test(err.message || '')) {
+      try {
+        const list = await client.models.list();
+        const ids  = (list.data || []).map(m => m.id).filter(Boolean).slice(0, 12);
+        if (ids.length) friendly += `\nModel "${model}" not found. Available models: ${ids.join(', ')}`;
+      } catch { /* listing not supported — keep the base message */ }
+    }
     console.error(`[llm] Error (${provider.name}):`, err.message);
     return { text: friendly, error: true, provider: provider.name };
   }

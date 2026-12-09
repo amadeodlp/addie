@@ -265,7 +265,20 @@ def handle_param_set(song, params):
     raw_value = None
     method = None
 
-    # Step 1: Try display→raw (works for ANY format: "-20 dB", "10:1", "350 Hz", "40%", bare "-10")
+    # Step 0: Non-numeric label on a continuous param ("A" / "Auto" on Glue
+    # Compressor Release, "Off", "Inf"...). Resolved by scanning display strings.
+    import re as _re
+    if not _re.search(r'\d', value_str):
+        label_raw = _match_display_label(param, value_str)
+        if label_raw is not None:
+            param.value = label_raw
+            return {
+                'value':    param.value,
+                'display':  param.str_for_value(param.value),
+                'resolved': 'Matched label "{}" → raw {:.6f}'.format(value_str, label_raw),
+            }
+
+    # Step 1: Try display→raw (works for ANY format: "-20 dB", "10:1", "350 Hz", "40%", "1.5 s", bare "-10")
     raw_from_display, display_result = _display_to_raw(param, value_str)
     if raw_from_display is not None:
         raw_value = raw_from_display
@@ -710,6 +723,17 @@ def _serialize_track_tier1(track, index, track_type):
         out['sends']  = []
     out['routingTarget'] = compat.get_routing_display(track)
 
+    # Device chain (names + bypass state only — no parameters). Cheap, and lets
+    # the LLM see every track's chain in the overview even when that track's
+    # full parameters were not fetched this turn (prevents duplicate inserts).
+    try:
+        out['devices'] = [
+            {'name': d.name, 'enabled': bool(_safe_get(d, 'is_active', True))}
+            for d in track.devices
+        ]
+    except Exception:
+        out['devices'] = []
+
     # Output routing options — needed so the LLM knows the exact display names
     # to use in set_routing without guessing. Only read for audio/midi tracks;
     # return and master tracks are routing destinations, not sources.
@@ -894,10 +918,25 @@ def _all_tracks(song):
     return result
 
 
+def _strip_return_letter(name):
+    """'C-Room' → 'room', 'C-C-Room' → 'room'. Return tracks are often referred
+    to with or without the send-letter prefix; compare without it."""
+    import re
+    s = name.lower().strip()
+    while re.match(r'^[a-l]\s*-\s*', s):
+        s = re.sub(r'^[a-l]\s*-\s*', '', s, count=1)
+    return s
+
+
 def _find_track_by_name(song, name):
     name_lower = name.lower().strip()
     for (track, _) in _all_tracks(song):
         if track.name.lower().strip() == name_lower:
+            return track
+    # Return tracks: match ignoring send-letter prefixes on both sides
+    target_stripped = _strip_return_letter(name)
+    for (track, t_type) in _all_tracks(song):
+        if t_type == 'return' and _strip_return_letter(track.name) == target_stripped:
             return track
     for (track, _) in _all_tracks(song):
         if name_lower in track.name.lower():
@@ -1034,17 +1073,69 @@ def _extract_number(display_str):
     return None
 
 
+def _normalized_number(display_str):
+    """Like _extract_number, but normalizes time units to milliseconds.
+
+    Live mixes units inside one parameter's display range (e.g. an envelope
+    attack shows "0.39 ms" … "400 ms" … "1.50 s" … "20.0 s"). Comparing raw
+    numbers across those strings breaks both the range check and the binary
+    search, so every display string and every target is normalized to ms
+    before comparing. Frequencies are already normalized to Hz by
+    _extract_number's 'k' handling."""
+    import re
+    num = _extract_number(display_str)
+    if num is None or num in (float('inf'), float('-inf')):
+        return num
+    m = re.search(r'-?\d+(?:\.\d+)?\s*(ms|s|sec|secs)\b', str(display_str).strip(), re.IGNORECASE)
+    if m and m.group(1).lower() in ('s', 'sec', 'secs'):
+        return num * 1000.0
+    return num
+
+
+def _match_display_label(param, target_display, samples=256):
+    """Resolve a non-numeric target (e.g. "A", "Auto", "Off") on a continuous
+    parameter by scanning param.str_for_value() across the range.
+
+    Exact (case-insensitive) match wins; otherwise a unique prefix match in
+    either direction ("Auto" ↔ "A"). Returns raw value or None."""
+    target = str(target_display).strip().lower()
+    if not target:
+        return None
+    lo, hi = param.min, param.max
+    exact, prefix = None, []
+    seen = set()
+    for i in range(samples + 1):
+        v = lo + (hi - lo) * i / float(samples)
+        try:
+            d = param.str_for_value(v).strip().lower()
+        except Exception:
+            continue
+        if d == target:
+            exact = v
+            break
+        if d and not any(ch.isdigit() for ch in d) and d not in seen:
+            if d.startswith(target) or target.startswith(d):
+                prefix.append(v)
+                seen.add(d)
+    if exact is not None:
+        return exact
+    if len(prefix) == 1:
+        return prefix[0]
+    return None
+
+
 def _display_to_raw(param, target_display):
     """Convert a display-unit value string to the corresponding raw value
     using binary search over param.str_for_value().
 
     Works for any parameter on any device — native or third-party.
     The only requirement is that the parameter's display values are monotonic
-    (either always increasing or always decreasing as raw increases).
+    (either always increasing or always decreasing as raw increases) once
+    units are normalized (see _normalized_number).
 
     Returns (raw_value, actual_display_string) or (None, error_message)."""
 
-    target_num = _extract_number(target_display)
+    target_num = _normalized_number(target_display)
     if target_num is None:
         return None, 'Could not extract a number from: {}'.format(target_display)
 
@@ -1052,15 +1143,15 @@ def _display_to_raw(param, target_display):
     hi = param.max
 
     # Determine direction: is the display value increasing or decreasing with raw?
-    lo_display_num = _extract_number(param.str_for_value(lo))
-    hi_display_num = _extract_number(param.str_for_value(hi))
+    lo_display_num = _normalized_number(param.str_for_value(lo))
+    hi_display_num = _normalized_number(param.str_for_value(hi))
 
     if lo_display_num is None or hi_display_num is None:
         return None, 'Could not read display values at range boundaries'
 
     # Handle -inf: if lo maps to -inf, bump lo slightly for the search
     if lo_display_num == float('-inf'):
-        lo_display_num = _extract_number(param.str_for_value(lo + (hi - lo) * 0.001))
+        lo_display_num = _normalized_number(param.str_for_value(lo + (hi - lo) * 0.001))
         if lo_display_num is None:
             return None, 'Could not determine scale near minimum'
 
@@ -1082,7 +1173,7 @@ def _display_to_raw(param, target_display):
     for _ in range(30):
         mid = (lo + hi) / 2.0
         mid_display = param.str_for_value(mid)
-        mid_num = _extract_number(mid_display)
+        mid_num = _normalized_number(mid_display)
         if mid_num is None:
             break
 
@@ -1448,26 +1539,64 @@ def handle_create_automation(song, params):
     if not breakpoints:
         return {'error': 'breakpoints array is empty'}
 
-    written = 0
-    p_min   = param.min
-    p_max   = param.max
+    # Breakpoint values arrive in DISPLAY units ("-40", "2.5 kHz", "400 ms"),
+    # exactly like param_set. Each is converted to raw through the parameter's
+    # own display scale; a bare number that cannot be read as display falls
+    # back to raw. insert_step() writes flat steps, so every segment between
+    # two breakpoints is subdivided into 1/16-note steps with linear
+    # interpolation in raw space — a "fade" is a ramp, not a staircase.
+    STEP = 0.25
+    p_min, p_max = param.min, param.max
 
-    for bp in breakpoints:
-        if len(bp) < 3:
-            logger.error('Skipping malformed breakpoint (need [time, value, duration]): {}'.format(bp))
-            continue
-        time_beats = float(bp[0])
-        value      = float(bp[1])
-        duration   = float(bp[2])
-
-        # Clamp value to parameter range
-        clamped = max(p_min, min(p_max, value))
-
+    def _to_raw(v):
+        s = str(v).strip()
+        raw, _ = _display_to_raw(param, s)
+        if raw is not None:
+            return raw
+        if not any(ch.isdigit() for ch in s):
+            lbl = _match_display_label(param, s)
+            if lbl is not None:
+                return lbl
         try:
-            envelope.insert_step(time_beats, clamped, duration)
-            written += 1
+            return max(p_min, min(p_max, float(s)))
+        except (TypeError, ValueError):
+            return None
+
+    points = []
+    for bp in breakpoints:
+        if len(bp) < 2:
+            logger.error('Skipping malformed breakpoint: {}'.format(bp))
+            continue
+        raw = _to_raw(bp[1])
+        if raw is None:
+            return {'error': 'could not convert automation value "{}" for "{}"'.format(
+                bp[1], params.get('paramName') or params.get('mixerParam', '?'))}
+        points.append((float(bp[0]), raw))
+    points.sort(key=lambda p: p[0])
+    if not points:
+        return {'error': 'no valid breakpoints'}
+
+    written = 0
+    def _step(t, r, d):
+        try:
+            envelope.insert_step(t, r, d)
+            return 1
         except Exception as e:
-            logger.error('insert_step failed at time={}: {}'.format(time_beats, e))
+            logger.error('insert_step failed at time={}: {}'.format(t, e))
+            return 0
+
+    for i in range(len(points) - 1):
+        (t0, r0), (t1, r1) = points[i], points[i + 1]
+        span = t1 - t0
+        if span <= 0:
+            continue
+        n = max(1, int(round(span / STEP)))
+        for k in range(n):
+            t = t0 + span * k / n
+            r = r0 + (r1 - r0) * k / float(n)
+            written += _step(t, r, span / n)
+    t_last, r_last = points[-1]
+    written += _step(t_last, r_last, STEP)
 
     logger.info('Wrote {} automation breakpoints for "{}" on track "{}"'.format(
         written, params.get('paramName') or params.get('mixerParam', '?'), track_name))
@@ -2642,7 +2771,11 @@ def handle_create_return(song, params):
         new_return = song.return_tracks[-1]
         name = params.get('name')
         if name:
-            new_return.name = str(name)
+            # Never store a send-letter prefix in the name ("C-Room" → "Room"):
+            # the letter belongs to the slot, and a stored prefix ends up doubled.
+            import re
+            clean = re.sub(r'^[A-La-l]\s*-\s*', '', str(name).strip()) or str(name)
+            new_return.name = clean
         return {
             'ok': True,
             'name': new_return.name,
@@ -3033,3 +3166,205 @@ def handle_clear_warp_markers(song, params):
         return {'error': 'clear_warp_markers failed: {}'.format(e)}
 
     return {'error': 'track not found: {}'.format(track_name)}
+
+
+# ─── ARRANGEMENT VIEW ─────────────────────────────────────────────────────────
+#
+# What the LOM allows in the Arrangement (Live 11/12):
+#   - Track.arrangement_clips                    read clips (Live 11.0+)
+#   - Track.duplicate_clip_to_arrangement(c, t)  copy a Session clip (with its
+#                                                clip envelopes) to beat t
+#   - Track.create_midi_clip(start, length)      empty MIDI clip (Live 12.1.10+)
+#   - Track.delete_clip(clip)                    delete an Arrangement clip
+#   - Song.cue_points / set_or_delete_cue()      locators
+# What it does NOT allow: writing track automation lanes, audio clip fades,
+# or envelopes on Arrangement clips (automation_envelope returns None there).
+# Arrangement dynamics are therefore built as Session clips with clip
+# envelopes and placed with duplicate_clip_to_arrangement.
+
+def _arrangement_clip_at(track, start, tol=0.001):
+    try:
+        for c in track.arrangement_clips:
+            if abs(float(c.start_time) - float(start)) <= tol:
+                return c
+    except AttributeError:
+        return None
+    return None
+
+
+def handle_get_arrangement(song, params):
+    """List Arrangement clips per track and the song's locators.
+    params: { trackNames: [...] }  — optional; omit for all audio/MIDI tracks."""
+    if song is None:
+        return {'error': 'no song loaded'}
+    requested = None
+    if params and params.get('trackNames'):
+        requested = [n.lower().strip() for n in params.get('trackNames')]
+
+    tracks_out = []
+    for (track, t_type) in _all_tracks(song):
+        if t_type in ('master', 'return'):
+            continue
+        if requested is not None and track.name.lower().strip() not in requested:
+            continue
+        clips = []
+        try:
+            for c in track.arrangement_clips:
+                clips.append({
+                    'name':         c.name,
+                    'start':        round(float(c.start_time), 4),
+                    'end':          round(float(c.end_time), 4),
+                    'isMidi':       bool(getattr(c, 'is_midi_clip', False)),
+                    'hasEnvelopes': bool(_safe_get(c, 'has_envelopes', False)),
+                })
+        except AttributeError:
+            return {'error': 'arrangement_clips not available — Live 11+ required'}
+        tracks_out.append({'name': track.name, 'type': t_type, 'clips': clips})
+
+    cues = []
+    try:
+        for cp in song.cue_points:
+            cues.append({'name': cp.name, 'time': round(float(cp.time), 4)})
+    except Exception:
+        pass
+
+    return {
+        'ok':         True,
+        'songLength': round(float(_safe_get(song, 'song_length', 0) or 0), 4),
+        'locators':   sorted(cues, key=lambda c: c['time']),
+        'tracks':     tracks_out,
+    }
+
+
+def handle_arrangement_place_clip(song, params):
+    """Copy a Session clip (and its clip envelopes) into the Arrangement.
+    params: { trackName, slotIndex, beat }"""
+    if song is None:
+        return {'error': 'no song loaded'}
+    track = _find_track_by_name(song, params.get('trackName', ''))
+    if track is None:
+        return {'error': 'track not found: {}'.format(params.get('trackName'))}
+    clip, err = _find_clip(song, track, params.get('slotIndex'))
+    if clip is None:
+        return err
+    try:
+        beat = float(params.get('beat'))
+    except (TypeError, ValueError):
+        return {'error': 'beat must be a number (position in beats, bar N starts at (N-1)*4 in 4/4)'}
+    if beat < 0:
+        return {'error': 'beat must be >= 0'}
+    try:
+        track.duplicate_clip_to_arrangement(clip, beat)
+    except AttributeError:
+        return {'error': 'duplicate_clip_to_arrangement not available — Live 11+ required'}
+    except Exception as e:
+        return {'error': 'arrangement_place_clip failed: {}'.format(e)}
+    placed = _arrangement_clip_at(track, beat)
+    return {
+        'ok':           True,
+        'track':        track.name,
+        'start':        beat,
+        'end':          round(float(placed.end_time), 4) if placed else None,
+        'hasEnvelopes': bool(_safe_get(placed, 'has_envelopes', False)) if placed else None,
+    }
+
+
+def handle_arrangement_create_midi_clip(song, params):
+    """Create a MIDI clip directly in the Arrangement and fill it.
+    params: { trackName, start, length, name?, notes?: [{pitch,start,duration,velocity}] }
+    Note start times are relative to the clip start."""
+    if song is None:
+        return {'error': 'no song loaded'}
+    track = _find_track_by_name(song, params.get('trackName', ''))
+    if track is None:
+        return {'error': 'track not found: {}'.format(params.get('trackName'))}
+    if not getattr(track, 'has_midi_input', False):
+        return {'error': 'track "{}" is not a MIDI track'.format(track.name)}
+    try:
+        start  = float(params.get('start'))
+        length = float(params.get('length'))
+    except (TypeError, ValueError):
+        return {'error': 'start and length must be numbers (beats)'}
+    if not hasattr(track, 'create_midi_clip'):
+        return {'error': 'Track.create_midi_clip requires Live 12.1.10+. '
+                         'Use create_clip in a Session slot + arrangement_place_clip instead.'}
+    if _arrangement_clip_at(track, start) is not None:
+        return {'error': 'an Arrangement clip already starts at beat {} on "{}"'.format(start, track.name)}
+    try:
+        track.create_midi_clip(start, length)
+    except Exception as e:
+        return {'error': 'create_midi_clip failed: {}'.format(e)}
+    clip = _arrangement_clip_at(track, start)
+    if clip is None:
+        return {'error': 'clip was created but could not be located at beat {}'.format(start)}
+    written = 0
+    notes = params.get('notes') or []
+    if notes:
+        try:
+            written = compat.set_clip_notes(clip, notes, True)
+        except Exception as e:
+            return {'error': 'clip created but writing notes failed: {}'.format(e)}
+    name = params.get('name')
+    if name:
+        try:
+            clip.name = str(name)
+        except Exception:
+            pass
+    return {'ok': True, 'track': track.name, 'start': start, 'length': length,
+            'noteCount': written, 'name': clip.name}
+
+
+def handle_arrangement_delete_clip(song, params):
+    """Delete the Arrangement clip that starts at a given beat.
+    params: { trackName, start }"""
+    if song is None:
+        return {'error': 'no song loaded'}
+    track = _find_track_by_name(song, params.get('trackName', ''))
+    if track is None:
+        return {'error': 'track not found: {}'.format(params.get('trackName'))}
+    try:
+        start = float(params.get('start'))
+    except (TypeError, ValueError):
+        return {'error': 'start must be a number (beats)'}
+    clip = _arrangement_clip_at(track, start)
+    if clip is None:
+        return {'error': 'no Arrangement clip starts at beat {} on "{}"'.format(start, track.name)}
+    try:
+        track.delete_clip(clip)
+    except Exception as e:
+        return {'error': 'delete failed: {}'.format(e)}
+    return {'ok': True, 'track': track.name, 'deletedStart': start}
+
+
+def handle_set_locator(song, params):
+    """Create (or rename) an Arrangement locator at a beat.
+    params: { beat, name? }"""
+    if song is None:
+        return {'error': 'no song loaded'}
+    try:
+        beat = float(params.get('beat'))
+    except (TypeError, ValueError):
+        return {'error': 'beat must be a number'}
+    name = params.get('name')
+
+    def _cue_at(t):
+        for cp in song.cue_points:
+            if abs(float(cp.time) - t) <= 0.001:
+                return cp
+        return None
+
+    try:
+        cue = _cue_at(beat)
+        if cue is None:
+            if song.is_playing:
+                return {'error': 'stop playback before adding locators'}
+            song.current_song_time = beat
+            song.set_or_delete_cue()
+            cue = _cue_at(beat)
+        if cue is None:
+            return {'error': 'locator could not be created at beat {}'.format(beat)}
+        if name:
+            cue.name = str(name)
+        return {'ok': True, 'beat': beat, 'name': cue.name}
+    except Exception as e:
+        return {'error': 'set_locator failed: {}'.format(e)}

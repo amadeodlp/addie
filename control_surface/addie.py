@@ -129,6 +129,9 @@ class Addie(ControlSurface):
             handle_set_track_delay,
             handle_freeze_track, handle_flatten_track,
             handle_get_warp_markers, handle_set_warp_marker, handle_clear_warp_markers,
+            handle_get_arrangement, handle_arrangement_place_clip,
+            handle_arrangement_create_midi_clip, handle_arrangement_delete_clip,
+            handle_set_locator,
         )
 
         song = self.song()
@@ -185,6 +188,11 @@ class Addie(ControlSurface):
             'get_warp_markers':  lambda p: handle_get_warp_markers(song, p),
             'set_warp_marker':   lambda p: handle_set_warp_marker(song, p),
             'clear_warp_markers': lambda p: handle_clear_warp_markers(song, p),
+            'get_arrangement':   lambda p: handle_get_arrangement(song, p),
+            'arrangement_place_clip':      lambda p: handle_arrangement_place_clip(song, p),
+            'arrangement_create_midi_clip': lambda p: handle_arrangement_create_midi_clip(song, p),
+            'arrangement_delete_clip':     lambda p: handle_arrangement_delete_clip(song, p),
+            'set_locator':       lambda p: handle_set_locator(song, p),
         }
 
         handler = handlers.get(command)

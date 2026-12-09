@@ -50,6 +50,9 @@ app.whenReady().then(async () => {
     return;
   }
 
+  try { syncInstalledControlSurface(); }
+  catch (e) { console.warn('[control-surface] Sync failed (non-fatal):', e.message); }
+
   setLoadingStatus(
     'Starting backend…',
     'Loading the server (first launch can take a minute on some PCs)'
@@ -393,7 +396,51 @@ ipcMain.handle('get-app-info', () => ({
 
 // Find all Ableton Live installations on this machine.
 // Returns array of { version, scriptsPath } sorted newest first.
-ipcMain.handle('find-ableton-paths', () => {
+ipcMain.handle('find-ableton-paths', () => findAbletonPaths());
+
+/**
+ * Keep an already-installed Addie control surface in step with the app.
+ *
+ * The Python bridge lives in Ableton's MIDI Remote Scripts folder, outside the
+ * app, so updating Addie would otherwise leave an old bridge behind (new Node
+ * commands → "unknown command"). On every launch, any Addie script folder
+ * found there is compared file-by-file with the bundled control_surface/ and
+ * refreshed when they differ. Folders are never created here — first install
+ * stays an explicit onboarding/settings step. Ableton loads the new code the
+ * next time it starts (or when the control surface is re-selected).
+ */
+function syncInstalledControlSurface() {
+  const fs  = require('fs');
+  const src = app.isPackaged
+    ? path.join(process.resourcesPath, 'control_surface')
+    : path.join(__dirname, '..', 'control_surface');
+  if (!fs.existsSync(src)) return [];
+
+  const srcFiles = fs.readdirSync(src).filter(f => f.endsWith('.py'));
+  const updated  = [];
+  for (const { scriptsPath } of findAbletonPaths()) {
+    let entries;
+    try { entries = fs.readdirSync(scriptsPath); } catch { continue; }
+    for (const name of entries.filter(n => n.toLowerCase() === 'addie')) {
+      const dest = path.join(scriptsPath, name);
+      try {
+        const stale = srcFiles.some(f => {
+          const d = path.join(dest, f);
+          return !fs.existsSync(d) || !fs.readFileSync(d).equals(fs.readFileSync(path.join(src, f)));
+        });
+        if (!stale) continue;
+        for (const f of srcFiles) fs.copyFileSync(path.join(src, f), path.join(dest, f));
+        updated.push(dest);
+      } catch (e) {
+        console.warn(`[control-surface] Could not update ${dest}: ${e.message}`);
+      }
+    }
+  }
+  if (updated.length) console.log('[control-surface] Updated:', updated.join(', '));
+  return updated;
+}
+
+function findAbletonPaths() {
   const fs = require('fs');
   const results = [];
 
@@ -442,7 +489,7 @@ ipcMain.handle('find-ableton-paths', () => {
   // Sort newest first by version string
   results.sort((a, b) => b.version.localeCompare(a.version, undefined, { numeric: true }));
   return results;
-});
+}
 
 // Find Ableton's User Library path.
 // Windows: %USERPROFILE%\Documents\Ableton\User Library
